@@ -1,0 +1,117 @@
+#pragma once
+
+#include "backend/interfaces.hpp"
+
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <unordered_map>
+
+namespace ffsys::backend {
+
+// High-fidelity in-memory reference implementation of FStore FMeta semantics.
+// Strictly enforces:
+//   - Single route_key atomicity (no hidden cross-group transactions)
+//   - Optimistic group_revision conflict checking on Scan
+//   - request_id idempotent deduplication with conflict detection
+//   - Lease guard validation against revoked/expired leases
+class InMemoryMetaStore final : public IMetaStore {
+public:
+    std::uint64_t Capabilities() const noexcept override {
+        return kCapSingleGroupCas | kCapCoordination;
+    }
+
+    Result<KvGetResponse> Get(std::string_view route_key,
+                              std::string_view key,
+                              bool allow_stale = false) override;
+
+    Result<KvScanResponse> Scan(const KvScanRequest& req) override;
+
+    Result<ConditionalWriteResponse> ConditionalWrite(
+        const ConditionalWriteRequest& req) override;
+
+    Result<LeaseInfo> GrantLease(std::string_view route_key,
+                                 std::string_view session_id,
+                                 std::uint64_t ttl_ms,
+                                 std::string_view request_id) override;
+
+    Status RevokeLease(std::string_view route_key, const LeaseGuard& guard) override;
+
+private:
+    struct Receipt {
+        std::string fingerprint;
+        ConditionalWriteResponse response;
+    };
+
+    struct RouteGroup {
+        std::uint64_t revision = 0;
+        std::map<std::string, std::string> kv;
+        std::unordered_map<std::string, Receipt> receipts;
+        std::unordered_map<LeaseId, LeaseInfo> leases;
+        std::unordered_map<std::string, LeaseId> lease_req_ids;
+    };
+
+    static std::string FingerprintRequest(const ConditionalWriteRequest& req);
+
+    std::mutex mu_;
+    std::uint64_t next_lsn_ = 1;
+    LeaseId next_lease_id_ = 1;
+    std::unordered_map<std::string, RouteGroup> groups_;
+};
+
+// High-fidelity in-memory reference implementation of FStore FServer Chunk semantics.
+// Strictly enforces append-only offset continuity, capacity limits, Freeze immutability,
+// and permanent deletion tombstones.
+class InMemoryChunkEngine final : public IChunkEngine {
+public:
+    explicit InMemoryChunkEngine(std::uint64_t default_chunk_capacity = 64ULL * 1024ULL * 1024ULL);
+
+    std::uint64_t Capabilities() const noexcept override {
+        return kCapFrozenFastRead;
+    }
+
+    Result<std::vector<AllocatedChunk>> AllocateChunks(
+        SpaceTier tier,
+        std::string_view blob_name,
+        std::uint32_t count,
+        std::string_view request_id) override;
+
+    Status CreateChunk(const AllocatedChunk& chunk) override;
+
+    Result<std::uint64_t> Append(std::string_view chunk_id,
+                                 std::uint64_t offset,
+                                 const BufferHandle& data,
+                                 std::uint32_t wait_timeout_ms = 1000) override;
+
+    Result<std::uint64_t> SyncChunk(
+        std::string_view chunk_id,
+        std::optional<std::uint64_t> expected_length = std::nullopt) override;
+
+    Result<std::uint64_t> FreezeChunk(std::string_view chunk_id,
+                                      std::uint64_t expected_length) override;
+
+    Result<ChunkReadResult> ReadChunk(std::string_view chunk_id,
+                                      std::uint64_t offset,
+                                      std::size_t length,
+                                      IBufferPool& pool) override;
+
+    Status DeleteBlob(std::uint64_t blob_seq_id) override;
+
+private:
+    struct ChunkRecord {
+        std::uint64_t blob_seq_id = 0;
+        std::uint64_t capacity = 0;
+        ChunkState state = ChunkState::kOpen;
+        bool deleted = false;
+        std::vector<std::byte> bytes;
+    };
+
+    std::mutex mu_;
+    std::uint64_t default_capacity_;
+    std::uint64_t next_blob_seq_ = 1;
+    std::uint64_t next_chunk_idx_ = 1;
+    std::unordered_map<std::string, ChunkRecord> chunks_;
+    std::unordered_map<std::uint64_t, std::vector<std::string>> blob_chunks_;
+};
+
+}  // namespace ffsys::backend

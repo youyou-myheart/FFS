@@ -1,0 +1,79 @@
+#include "data/extent_map.hpp"
+#include "data/pfl_layout.hpp"
+#include "support/unit.hpp"
+
+namespace {
+
+void TestDefaultPflResolution() {
+    const auto policy = ffsys::data::PflLayoutEngine::DefaultHpcPolicy();
+    unit::check(ffsys::data::PflLayoutEngine::Validate(policy).ok(), "default PFL must be valid");
+
+    // Inline tier: [0, 64 KiB)
+    auto r0 = ffsys::data::PflLayoutEngine::Resolve(policy, 1024);
+    unit::check(r0.ok() && r0.value().layout_type == ffsys::LayoutType::kInline, "offset 1K should be inline");
+
+    // Small striped tier: [64 KiB, 4 MiB)
+    auto r1 = ffsys::data::PflLayoutEngine::Resolve(policy, 128ULL * 1024ULL);
+    unit::check(r1.ok() && r1.value().layout_type == ffsys::LayoutType::kStriped, "offset 128K should be striped");
+    unit::check(r1.value().stripe_slot == 0, "1-stripe tier slot must be 0");
+
+    // Wide HPC tier: [512 MiB, +inf), 64 stripes x 64 MiB
+    const std::uint64_t off_large = 512ULL * 1024ULL * 1024ULL + 64ULL * 1024ULL * 1024ULL * 3 + 4096;
+    auto r2 = ffsys::data::PflLayoutEngine::Resolve(policy, off_large);
+    unit::check(r2.ok() && r2.value().stripe_slot == 3, "stripe slot should wrap cleanly");
+    unit::check(r2.value().offset_in_stripe == 4096, "offset in stripe mismatch");
+
+    // Cross-boundary range split across [0, 64KiB) and [64KiB, 4MiB)
+    auto spans = ffsys::data::PflLayoutEngine::SplitRange(policy, 32ULL * 1024ULL, 96ULL * 1024ULL);
+    unit::check(spans.ok() && spans.value().size() == 2, "cross-component range should split into 2 spans");
+    unit::check(spans.value()[0].length == 32ULL * 1024ULL, "first span length");
+    unit::check(spans.value()[1].length == 64ULL * 1024ULL, "second span length");
+}
+
+void TestExtentOverlapAndHoles() {
+    // File size 10000:
+    //   [0, 1000)    -> Hole
+    //   [1000, 6000) -> Chunk A (gen=1, chunk_off=0)
+    //   [2500, 4000) -> Chunk B (gen=2, chunk_off=100) overwrites middle of A
+    //   [6000, 8000) -> Hole
+    //   [8000, 9500) -> Chunk C (gen=3, chunk_off=0)
+    //   [9500,10000) -> Hole
+    std::vector<ffsys::Extent> extents = {
+        {.file_offset = 1000, .length = 5000, .commit_gen = 1, .chunk_id = "chunkA", .chunk_offset = 0},
+        {.file_offset = 2500, .length = 1500, .commit_gen = 2, .chunk_id = "chunkB", .chunk_offset = 100},
+        {.file_offset = 8000, .length = 1500, .commit_gen = 3, .chunk_id = "chunkC", .chunk_offset = 0},
+    };
+
+    const auto segs = ffsys::data::ExtentMap::ResolveRead(extents, 0, 10000, 10000);
+    unit::check(segs.size() == 7, "expected 7 resolved read segments");
+
+    unit::check(segs[0].is_hole && segs[0].file_offset == 0 && segs[0].length == 1000, "seg0 hole");
+    unit::check(!segs[1].is_hole && segs[1].chunk_id == "chunkA" && segs[1].chunk_offset == 0 && segs[1].length == 1500, "seg1 A prefix");
+    unit::check(!segs[2].is_hole && segs[2].chunk_id == "chunkB" && segs[2].chunk_offset == 100 && segs[2].length == 1500, "seg2 B overwrite");
+    unit::check(!segs[3].is_hole && segs[3].chunk_id == "chunkA" && segs[3].chunk_offset == 3000 && segs[3].length == 2000, "seg3 A suffix");
+    unit::check(segs[4].is_hole && segs[4].file_offset == 6000 && segs[4].length == 2000, "seg4 mid hole");
+    unit::check(!segs[5].is_hole && segs[5].chunk_id == "chunkC" && segs[5].length == 1500, "seg5 C");
+    unit::check(segs[6].is_hole && segs[6].file_offset == 9500 && segs[6].length == 500, "seg6 tail hole");
+
+    // Truncate to 3000 drops chunk C and trims A & B
+    const auto trimmed = ffsys::data::ExtentMap::Truncate(extents, 3000);
+    unit::check(trimmed.size() == 2, "truncate should drop extents beyond EOF");
+    unit::check(trimmed[0].length == 2000 && trimmed[1].length == 500, "truncate should clamp crossing extents");
+
+    // Compaction evaluation detects high dead ratio when full overwrite happens
+    std::vector<ffsys::Extent> overwritten = {
+        {.file_offset = 0, .length = 4096, .commit_gen = 1, .chunk_id = "old"},
+        {.file_offset = 0, .length = 4096, .commit_gen = 2, .chunk_id = "new"},
+    };
+    const auto advice = ffsys::data::ExtentMap::EvaluateCompaction(overwritten, 4096, 32, 0.30);
+    unit::check(advice.recommended && advice.dead_ratio >= 0.49, "50% dead bytes must trigger compaction");
+}
+
+}  // namespace
+
+int main() {
+    return unit::run({
+        {"DefaultPflResolution", TestDefaultPflResolution},
+        {"ExtentOverlapAndHoles", TestExtentOverlapAndHoles},
+    });
+}

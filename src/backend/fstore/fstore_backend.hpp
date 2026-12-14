@@ -1,0 +1,77 @@
+#pragma once
+
+#include "backend/interfaces.hpp"
+
+#include <string>
+
+namespace ffsys::backend {
+
+struct FStoreConfig {
+    std::string master_endpoint;
+    std::string meta_pool;
+    std::string hot_space;
+    std::string pack_space;
+    std::string cold_ec_space;
+    int connect_timeout_ms = 1000;
+    int rpc_timeout_ms = 5000;
+    bool enable_rdma_when_available = true;
+    bool enable_cross_shard_txn_when_available = false;
+};
+
+// Native FStore C++20 SDK adapter (built with -DFFS_ENABLE_FSTORE=ON on Linux).
+// Maps IMetaStore -> chunkstore::meta::DistributedClient and
+// IChunkEngine -> chunkstore::SpaceClient / SpaceChunk.
+class FStoreMetaAdapter final : public IMetaStore {
+public:
+    explicit FStoreMetaAdapter(FStoreConfig config);
+    ~FStoreMetaAdapter() override;
+
+    std::uint64_t Capabilities() const noexcept override;
+    Result<KvGetResponse> Get(std::string_view route_key,
+                              std::string_view key,
+                              bool allow_stale = false) override;
+    Result<KvScanResponse> Scan(const KvScanRequest& req) override;
+    Result<ConditionalWriteResponse> ConditionalWrite(
+        const ConditionalWriteRequest& req) override;
+    Result<LeaseInfo> GrantLease(std::string_view route_key,
+                                 std::string_view session_id,
+                                 std::uint64_t ttl_ms,
+                                 std::string_view request_id) override;
+    Status RevokeLease(std::string_view route_key, const LeaseGuard& guard) override;
+
+private:
+    FStoreConfig config_;
+};
+
+class FStoreChunkAdapter final : public IChunkEngine {
+public:
+    explicit FStoreChunkAdapter(FStoreConfig config);
+    ~FStoreChunkAdapter() override;
+
+    std::uint64_t Capabilities() const noexcept override;
+    Result<std::vector<AllocatedChunk>> AllocateChunks(
+        SpaceTier tier,
+        std::string_view blob_name,
+        std::uint32_t count,
+        std::string_view request_id) override;
+    Status CreateChunk(const AllocatedChunk& chunk) override;
+    Result<std::uint64_t> Append(std::string_view chunk_id,
+                                 std::uint64_t offset,
+                                 const BufferHandle& data,
+                                 std::uint32_t wait_timeout_ms = 1000) override;
+    Result<std::uint64_t> SyncChunk(
+        std::string_view chunk_id,
+        std::optional<std::uint64_t> expected_length = std::nullopt) override;
+    Result<std::uint64_t> FreezeChunk(std::string_view chunk_id,
+                                      std::uint64_t expected_length) override;
+    Result<ChunkReadResult> ReadChunk(std::string_view chunk_id,
+                                      std::uint64_t offset,
+                                      std::size_t length,
+                                      IBufferPool& pool) override;
+    Status DeleteBlob(std::uint64_t blob_seq_id) override;
+
+private:
+    FStoreConfig config_;
+};
+
+}  // namespace ffsys::backend

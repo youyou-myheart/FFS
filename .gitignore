@@ -1,0 +1,10 @@
+/build*/
+__pycache__/
+*.py[cod]
+.DS_Store
+compile_commands.json
+.cache/
+*.o
+*.a
+*.so
+*.dylib

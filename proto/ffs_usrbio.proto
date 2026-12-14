@@ -1,0 +1,56 @@
+syntax = "proto3";
+
+package ffsys.usrbio.v1;
+
+// Handshake between an application process (libffs_usrbio / LD_PRELOAD / MPI-IO)
+// and the local node daemon (ffsd) over Unix Domain Socket.
+// Bulk data buffers are exchanged via mmap'd shared memory (memfd / hugetlbfs)
+// and future RDMA-registered Memory Regions.
+
+message AttachRequest {
+  uint32 protocol_version = 1;
+  uint64 client_pid = 2;
+  uint32 sq_entries = 3;           // Power of two, e.g. 256..4096
+  uint32 cq_entries = 4;
+  uint64 shm_buffer_bytes = 5;     // Shared I/O arena size
+  bool prefer_hugepages = 6;
+}
+
+message AttachResponse {
+  int32 error_code = 1;
+  string error_message = 2;
+  uint64 channel_id = 3;
+  uint32 sq_entries = 4;
+  uint32 cq_entries = 5;
+  uint64 shm_buffer_bytes = 6;
+  bool rdma_mr_backed = 7;         // True when arena is registered as RDMA MR
+}
+
+enum IoOpcode {
+  IO_NOP = 0;
+  IO_OPEN = 1;
+  IO_CLOSE = 2;
+  IO_READ = 3;
+  IO_WRITE = 4;
+  IO_FSYNC = 5;
+  IO_STAT = 6;
+  IO_TRUNCATE = 7;
+  IO_PREFETCH = 8;
+}
+
+// Control-plane mirror of the fixed-size 64-byte lock-free SQ entry layout.
+message IoSubmissionDescPB {
+  uint64 user_data = 1;
+  IoOpcode opcode = 2;
+  uint64 fd = 3;
+  uint64 file_offset = 4;
+  uint64 shm_offset = 5;
+  uint32 length = 6;
+  uint32 flags = 7;
+}
+
+message IoCompletionDescPB {
+  uint64 user_data = 1;
+  int64 result = 2;                // Bytes transferred or -errno
+  uint32 flags = 3;
+}

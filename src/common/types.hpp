@@ -1,0 +1,131 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ffsys {
+
+using Ino = std::uint64_t;
+using Gen = std::uint64_t;
+using Epoch = std::uint64_t;
+using LeaseId = std::uint64_t;
+using SpaceId = std::uint32_t;
+
+inline constexpr Ino kRootIno = 1;
+inline constexpr std::uint64_t kDefaultInlineMaxBytes = 64ULL * 1024ULL;
+inline constexpr std::uint32_t kDefaultDirSplitThreshold = 32768U;
+inline constexpr std::uint32_t kTxBucketCount = 64U;
+inline constexpr std::uint32_t kGcBucketCount = 64U;
+
+enum class FileType : std::uint8_t {
+    kUnknown = 0,
+    kRegular = 1,
+    kDirectory = 2,
+    kSymlink = 3,
+    kFifo = 4,
+    kSocket = 5,
+    kCharDev = 6,
+    kBlockDev = 7,
+};
+
+enum class ConsistencyMode : std::uint8_t {
+    kCto = 0,        // Close-to-Open (HPC default)
+    kStrict = 1,     // Strong POSIX with Caps revocation
+    kImmutable = 2,  // Read-only dataset, permanent client cache
+};
+
+enum class LayoutType : std::uint8_t {
+    kInline = 0,
+    kStriped = 1,
+    kExtentTree = 2,
+};
+
+enum class ChunkState : std::uint8_t {
+    kOpen = 0,
+    kFrozen = 1,
+    kSealed = 2,
+};
+
+enum class SpaceTier : std::uint8_t {
+    kHotReplica = 0,
+    kSmallPack = 1,
+    kColdEc = 2,
+    kMutableSpdk = 3,
+};
+
+enum class DirShardState : std::uint8_t {
+    kStable = 0,
+    kSplitting = 1,
+};
+
+// File capability bitmask (inspired by CephFS Caps / Lustre LDLM).
+enum CapBits : std::uint32_t {
+    kCapNone = 0,
+    kCapStatRead = 1U << 0,    // Fs: cached stat/attr
+    kCapStatWrite = 1U << 1,   // Fx: exclusive attr mutation
+    kCapDataRead = 1U << 2,    // Fr: cached data read
+    kCapDataWrite = 1U << 3,   // Fw: buffered data write
+    kCapImmutable = 1U << 4,   // Fi: permanent immutable Frozen read cache
+};
+
+// Progressive File Layout (Lustre PFL) component covering [start_offset, end_offset).
+// end_offset == 0 means unbounded (+infinity).
+struct PflComponent {
+    std::uint64_t start_offset = 0;
+    std::uint64_t end_offset = 0;
+    LayoutType layout_type = LayoutType::kStriped;
+    std::uint32_t stripe_count = 1;
+    std::uint64_t stripe_size = 64ULL * 1024ULL * 1024ULL;
+    SpaceTier preferred_tier = SpaceTier::kHotReplica;
+};
+
+struct PflPolicy {
+    std::vector<PflComponent> components;
+};
+
+struct InodeAttr {
+    Ino ino = 0;
+    FileType type = FileType::kUnknown;
+    std::uint32_t mode = 0644;
+    std::uint32_t uid = 0;
+    std::uint32_t gid = 0;
+    std::uint32_t nlink = 1;
+    std::uint64_t size = 0;
+    std::uint64_t atime_ns = 0;
+    std::uint64_t mtime_ns = 0;
+    std::uint64_t ctime_ns = 0;
+    Gen generation = 1;
+    LayoutType layout_type = LayoutType::kInline;
+    bool immutable = false;
+    std::uint64_t primary_blob_seq_id = 0;
+    Epoch layout_epoch = 1;
+    Gen next_extent_gen = 1;
+    bool orphan = false;
+    std::uint32_t dir_shard_count = 1;
+    DirShardState dir_shard_state = DirShardState::kStable;
+    std::uint32_t dir_splitting_to = 0;
+};
+
+struct Dentry {
+    std::string name;
+    Ino child_ino = 0;
+    FileType type = FileType::kUnknown;
+    Gen generation = 1;
+    std::string pending_tx_id;
+};
+
+struct Extent {
+    std::uint64_t file_offset = 0;
+    std::uint64_t length = 0;
+    Gen commit_gen = 0;
+    std::string chunk_id;
+    std::uint64_t chunk_offset = 0;
+    std::uint64_t blob_seq_id = 0;
+    SpaceId space_id = 0;
+    ChunkState state = ChunkState::kOpen;
+    std::uint32_t crc32c = 0;
+    bool packed = false;
+};
+
+}  // namespace ffsys

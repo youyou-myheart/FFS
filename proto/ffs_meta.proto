@@ -1,0 +1,241 @@
+syntax = "proto3";
+
+package ffsys.meta.v1;
+
+enum FileType {
+  FILE_TYPE_UNSPECIFIED = 0;
+  FILE_TYPE_REGULAR = 1;
+  FILE_TYPE_DIRECTORY = 2;
+  FILE_TYPE_SYMLINK = 3;
+  FILE_TYPE_FIFO = 4;
+  FILE_TYPE_SOCKET = 5;
+  FILE_TYPE_CHAR_DEV = 6;
+  FILE_TYPE_BLOCK_DEV = 7;
+}
+
+enum ConsistencyMode {
+  CONSISTENCY_CTO = 0;       // Close-to-Open (HPC default)
+  CONSISTENCY_STRICT = 1;    // Strong POSIX with Caps revocation
+  CONSISTENCY_IMMUTABLE = 2; // Read-only dataset, permanent client cache
+}
+
+enum LayoutType {
+  LAYOUT_INLINE = 0;         // Small file stored directly in ino:<ino>/inline
+  LAYOUT_STRIPED = 1;        // Progressive File Layout (PFL) striped chunks
+  LAYOUT_EXTENT_TREE = 2;    // Log-structured random write extent map
+}
+
+enum ChunkState {
+  CHUNK_OPEN = 0;
+  CHUNK_FROZEN = 1;
+  CHUNK_SEALED = 2;
+}
+
+enum SpaceTier {
+  TIER_HOT_REPLICA = 0;      // Low-latency NVMe multi-replica
+  TIER_SMALL_PACK = 1;       // Packed small-file chunks
+  TIER_COLD_EC = 2;          // Future FStore RS EC space
+  TIER_MUTABLE_SPDK = 3;     // Future FStore SPDK mutable overwrite space
+}
+
+message SpaceBindingPB {
+  string space_name = 1;
+  uint32 space_id = 2;
+  SpaceTier tier = 3;
+  uint64 chunk_size = 4;
+  uint32 replicas = 5;
+  string ec_profile = 6;     // Optional, e.g. "rs-8+2" for future EC space
+}
+
+// Progressive File Layout component covering [start_offset, end_offset).
+// end_offset == 0 means unbounded (+infinity).
+message PflComponentPB {
+  uint64 start_offset = 1;
+  uint64 end_offset = 2;
+  LayoutType layout_type = 3;
+  uint32 stripe_count = 4;
+  uint64 stripe_size = 5;
+  SpaceTier preferred_tier = 6;
+}
+
+message PflPolicyPB {
+  repeated PflComponentPB components = 1;
+}
+
+// Stored in route_key = "fs:super", key = "super/meta"
+message SuperblockPB {
+  string fs_uuid = 1;
+  string fs_name = 2;
+  uint32 format_version = 3;
+  string meta_pool = 4;
+  repeated SpaceBindingPB spaces = 5;
+  PflPolicyPB default_pfl = 6;
+  ConsistencyMode default_consistency = 7;
+  uint64 inline_max_bytes = 8;        // Default 65536 (64 KiB)
+  uint32 dir_split_threshold = 9;     // Default 32768 entries
+  uint64 created_at_ns = 10;
+  uint64 feature_flags = 11;
+}
+
+message QuotaRulePB {
+  uint64 dir_ino = 1;
+  uint64 max_bytes = 2;
+  uint64 max_inodes = 3;
+  uint64 updated_at_ns = 4;
+}
+
+enum DirShardState {
+  DIR_SHARD_STABLE = 0;
+  DIR_SHARD_SPLITTING = 1;
+}
+
+// Stored in route_key = "dir:<dir_ino>:<bucket>", key = "meta"
+message DirBucketMetaPB {
+  uint64 dir_ino = 1;
+  uint32 bucket = 2;
+  uint32 shard_count = 3;
+  uint64 epoch = 4;
+  DirShardState state = 5;
+  uint32 splitting_to = 6;
+}
+
+// Stored in route_key = "dir:<dir_ino>:<bucket>", key = "d/<name>"
+message DentryPB {
+  uint64 child_ino = 1;
+  FileType file_type = 2;
+  uint64 generation = 3;
+  string pending_tx_id = 4;  // Non-empty when locked by a cross-directory Intent
+}
+
+// Stored in route_key = "dir:<dir_ino>:0", key = "stat"
+message DirStatPB {
+  uint64 approx_entries = 1;
+  uint64 approx_bytes = 2;
+  uint64 updated_at_ns = 3;
+}
+
+// Stored in route_key = "ino:<ino>", key = "attr"
+message InodeAttrPB {
+  uint64 ino = 1;
+  FileType file_type = 2;
+  uint32 mode = 3;
+  uint32 uid = 4;
+  uint32 gid = 5;
+  uint32 nlink = 6;
+  uint64 size = 7;
+  uint64 blocks = 8;
+  uint64 atime_ns = 9;
+  uint64 mtime_ns = 10;
+  uint64 ctime_ns = 11;
+  uint64 generation = 12;
+  LayoutType layout_type = 13;
+  PflPolicyPB pfl_policy = 14;         // Inherited by children if directory
+  bool immutable = 15;
+  uint64 primary_blob_seq_id = 16;
+  uint64 layout_epoch = 17;
+  uint64 next_extent_gen = 18;
+  bool orphan = 19;
+  uint64 orphan_lease_id = 20;
+  uint32 dir_shard_count = 21;         // Directories only, default 1
+  DirShardState dir_shard_state = 22;
+  uint32 dir_splitting_to = 23;
+}
+
+// Stored in route_key = "ino:<ino>", key = "ext/<be64(file_off)>/<be64(gen)>"
+message ExtentPB {
+  uint64 file_offset = 1;
+  uint64 length = 2;
+  uint64 commit_gen = 3;
+  string chunk_id = 4;                 // 30-char hex FStore 120-bit Chunk ID
+  uint64 chunk_offset = 5;
+  uint64 blob_seq_id = 6;
+  uint32 space_id = 7;
+  ChunkState state = 8;
+  fixed32 crc32c = 9;
+  bool packed = 10;                    // True if shared small-file pack chunk
+}
+
+message CapHolderPB {
+  string session_id = 1;
+  uint64 lease_id = 2;
+  uint64 lease_generation = 3;
+  uint32 cap_mask = 4;                 // Bitmask: Fs=1, Fx=2, Fr=4, Fw=8, Fi=16
+  uint64 granted_at_ns = 5;
+}
+
+// Stored in route_key = "ino:<ino>", key = "caps"
+message CapsStatePB {
+  uint64 epoch = 1;
+  repeated CapHolderPB holders = 2;
+}
+
+// Stored in route_key = "ino:<ino>", key = "open/<session_id>"
+message OpenRefPB {
+  string session_id = 1;
+  uint64 lease_id = 2;
+  uint64 lease_generation = 3;
+  uint32 open_flags = 4;
+  uint32 ref_count = 5;
+}
+
+enum LockType {
+  LOCK_READ = 0;
+  LOCK_WRITE = 1;
+}
+
+// Stored in route_key = "ino:<ino>", key = "lock/<owner_id>/<be64(start)>"
+message PosixLockPB {
+  string owner_id = 1;
+  string session_id = 2;
+  uint64 lease_id = 3;
+  uint64 lease_generation = 4;
+  uint64 pid = 5;
+  LockType type = 6;
+  uint64 start = 7;
+  uint64 end = 8;                      // Inclusive; UINT64_MAX means EOF
+}
+
+enum CrossTxnOp {
+  CROSS_TXN_RENAME = 0;
+  CROSS_TXN_LINK = 1;
+  CROSS_TXN_DIR_SPLIT = 2;
+}
+
+enum CrossTxnState {
+  TXN_PREPARING = 0;
+  TXN_COMMITTED = 1;
+  TXN_ABORTED = 2;
+}
+
+// Stored in route_key = "tx:<bucket>", key = "tx/<tx_id>"
+message CrossTxnIntentPB {
+  string tx_id = 1;
+  CrossTxnOp op = 2;
+  CrossTxnState state = 3;
+  uint64 src_parent_ino = 4;
+  string src_name = 5;
+  uint64 dst_parent_ino = 6;
+  string dst_name = 7;
+  uint64 target_ino = 8;
+  uint64 replaced_ino = 9;
+  string session_id = 10;
+  uint64 lease_id = 11;
+  uint64 created_at_ns = 12;
+  uint64 deadline_ns = 13;
+}
+
+// Stored in route_key = "gc:<bucket>", key = "gc/orphan/<be64(ino)>"
+message OrphanGcPB {
+  uint64 ino = 1;
+  uint64 created_at_ns = 2;
+  uint64 lease_id = 3;
+}
+
+// Stored in route_key = "gc:<bucket>", key = "gc/blob/<be64(seq_id)>"
+message BlobGcPB {
+  uint32 space_id = 1;
+  uint64 blob_seq_id = 2;
+  repeated string chunk_ids = 3;
+  string reason = 4;
+  uint64 enqueued_at_ns = 5;
+}

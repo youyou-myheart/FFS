@@ -1,0 +1,68 @@
+# FFS (FStore File System)
+
+面向高性能计算（HPC）与 AI 大规模训练/推理的并行分布式文件系统，构建于 [FStore](https://github.com/youyou-myheart/FStore) 存储底座之上。
+
+## 核心目标
+
+- **完整 POSIX 语义**：目录树、硬/软链接、原子 Rename（同目录 & 跨目录）、随机读写与稀疏文件、`truncate` / `fallocate`、xattr / ACL、POSIX 字节范围锁（`flock` / `fcntl`）、`unlink-while-open` 与目录配额。
+- **HPC 极致性能**：参考 Lustre（渐进条带 PFL / MPI-IO）、JuiceFS（极简运维 / 多级缓存）与 DeepSeek 3FS（USRBIO 共享内存零拷贝 / 只读 Frozen 极速直读），默认采用单 `route_key` 事务设计，**尽量避免跨 Shard 事务**。
+- **用户极简接入**：统一 `ffs` CLI，提供 FUSE3 挂载、USRBIO 共享内存零拷贝、`LD_PRELOAD` 无侵入拦截、MPI-IO ROMIO 驱动与 PyTorch 插件。
+- **面向未来 FStore 演进**：通过 `IBufferPool`、`IChunkEngine`、`IMetaStore` 抽象层，在当前 FStore（TCP bRPC + Append-Only Chunk + 多副本 + 同 Shard 条件写）上即可运行，并无缝承接 FStore 未来的 **RDMA、SPDK、EC 纠删码与跨 Shard 事务**。
+
+## 设计文档
+
+- [系统总体架构与 HPC 设计](docs/architecture.md)
+- [元数据 KV Schema、动态目录分片与无跨 Shard 事务协议](docs/metadata_schema.md)
+- [FStore 底座契约与未来演进（RDMA / SPDK / EC / 跨 Shard 事务）](docs/fstore_evolution.md)
+
+## 代码目录
+
+```text
+FFS/
+├── proto/                 元数据、布局与 USRBIO Protobuf 协议定义
+├── docs/                  架构、Schema 与底座协作设计文档
+├── src/
+│   ├── common/            错误码/Status、强类型、大端键编码、零拷贝对齐内存池(IBufferPool)
+│   ├── backend/           IMetaStore / IChunkEngine 抽象、内存参考后端与 FStore 适配层
+│   ├── data/              Lustre PFL 渐进条带路由引擎、Log-Structured Extent 区间解析引擎
+│   ├── meta/              无跨 Shard 事务的 POSIX 元数据状态机与目录/Inode 管理
+│   ├── cache/             (M2) L1 DRAM + L2 本地 NVMe Frozen 块缓存 + L3 P2P 缓存
+│   ├── client/            (M2) 核心 FFS Client Engine (libffs) 与单机守护进程 (ffsd)
+│   ├── fuse/              (M1/M2) FUSE3 高性能异步挂载前端
+│   ├── usrbio/            (M2) 共享内存 RingBuffer 零拷贝通道
+│   ├── intercept/         (M2) LD_PRELOAD 透明加速库
+│   ├── mpi/               (M3) MPI-IO ROMIO ADIO 驱动
+│   ├── worker/            (M3) 无状态后台维护进程 (Compaction / Tiering / GC / Fsck)
+│   └── cli/               统一命令行工具 (ffs)
+├── tests/                 单元测试、POSIX 语义测试与故障验证
+└── benchmarks/            (M2+) IOR / mdtest / Checkpoint 基准套件
+```
+
+## 编译与测试
+
+核心库与内存参考后端测试仅依赖 C++20 编译器与 CMake 3.20+（开启 FStore/FUSE3 适配需在 Linux 上配置对应依赖）：
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+开启完整 FStore 后端与 Protobuf：
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DFFS_ENABLE_PROTOBUF=ON \
+  -DFFS_ENABLE_FSTORE=ON \
+  -DFFS_ENABLE_FUSE=ON
+cmake --build build -j
+```
+
+## CLI 概览
+
+```sh
+./build/ffs --help
+./build/ffs format --master 10.0.0.10:8090 --meta-pool ffs-meta --hot-space ffs-hot myfs
+./build/ffs mount myfs /mnt/ffs --cache-dir /nvme0/ffs-cache --consistency cto
+./build/ffs stripe set /mnt/ffs/checkpoints --stripe-count 64 --stripe-size 64MiB
+```
