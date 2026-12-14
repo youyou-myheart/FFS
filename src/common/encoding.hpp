@@ -84,6 +84,7 @@ struct RouteKeys {
 struct MetaKeys {
     static std::string SuperMeta() { return "super/meta"; }
     static std::string NextIno() { return "super/next_ino"; }
+    static std::string DirRenameLock() { return "super/dir_rename_lock"; }
 
     static std::string DirMeta() { return "meta"; }
     static std::string DentryPrefix() { return "d/"; }
@@ -96,13 +97,18 @@ struct MetaKeys {
     }
 
     static std::string InodeAttr() { return "attr"; }
+    static std::string OrphanMark() { return "orphan"; }
     static std::string InlineData() { return "inline"; }
     static std::string SymlinkTarget() { return "sym"; }
     static std::string Caps() { return "caps"; }
 
+    // Fixed 64 MiB logical chunk slot indexing: extents never cross a slot boundary.
     static std::string ExtentPrefix() { return "ext/"; }
-    static std::string Extent(std::uint64_t file_offset, Gen commit_gen) {
-        return "ext/" + EncodeBe64Hex(file_offset) + "/" + EncodeBe64Hex(commit_gen);
+    static std::string ExtentSlotPrefix(std::uint64_t logical_chunk_idx) {
+        return "ext/" + EncodeBe64Hex(logical_chunk_idx) + "/";
+    }
+    static std::string Extent(std::uint64_t logical_chunk_idx, Gen commit_gen) {
+        return "ext/" + EncodeBe64Hex(logical_chunk_idx) + "/" + EncodeBe64Hex(commit_gen);
     }
 
     static std::string XattrPrefix() { return "x/"; }
@@ -124,6 +130,7 @@ struct MetaKeys {
     }
 
     static std::string LockPrefix() { return "lock/"; }
+    static std::string TxPrefix() { return "tx/"; }
     static std::string TxIntent(std::string_view tx_id) {
         std::string key;
         key.reserve(3 + tx_id.size());
@@ -132,10 +139,12 @@ struct MetaKeys {
         return key;
     }
 
+    static std::string OrphanGcPrefix() { return "gc/orphan/"; }
     static std::string OrphanGc(Ino ino) {
         return "gc/orphan/" + EncodeBe64Hex(ino);
     }
 
+    static std::string BlobGcPrefix() { return "gc/blob/"; }
     static std::string BlobGc(std::uint64_t seq_id) {
         return "gc/blob/" + EncodeBe64Hex(seq_id);
     }

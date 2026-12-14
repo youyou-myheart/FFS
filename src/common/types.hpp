@@ -13,6 +13,7 @@ using LeaseId = std::uint64_t;
 using SpaceId = std::uint32_t;
 
 inline constexpr Ino kRootIno = 1;
+inline constexpr std::uint64_t kLogicalChunkSize = 64ULL * 1024ULL * 1024ULL;
 inline constexpr std::uint64_t kDefaultInlineMaxBytes = 64ULL * 1024ULL;
 inline constexpr std::uint32_t kDefaultDirSplitThreshold = 32768U;
 inline constexpr std::uint32_t kTxBucketCount = 64U;
@@ -105,6 +106,16 @@ struct InodeAttr {
     std::uint32_t dir_shard_count = 1;
     DirShardState dir_shard_state = DirShardState::kStable;
     std::uint32_t dir_splitting_to = 0;
+    Ino parent_ino = 0;   // Directories only: parent pointer for cycle detection
+    bool deleting = false; // Directories only: frozen before rmdir / rename overwrite
+};
+
+struct DirBucketMeta {
+    Ino dir_ino = 0;
+    std::uint32_t bucket = 0;
+    std::uint32_t shard_count = 1;
+    Epoch epoch = 1;
+    bool deleting = false;
 };
 
 struct Dentry {
@@ -126,6 +137,32 @@ struct Extent {
     ChunkState state = ChunkState::kOpen;
     std::uint32_t crc32c = 0;
     bool packed = false;
+    bool is_hole = false;                // Shadow zero/truncate/punch-hole extent
+    std::uint64_t logical_chunk_idx = 0; // file_offset / kLogicalChunkSize
+};
+
+enum class CrossTxnState : std::uint8_t {
+    kPreparing = 0,
+    kCommitted = 1,
+    kAborted = 2,
+};
+
+struct CrossTxnIntent {
+    std::string tx_id;
+    CrossTxnState state = CrossTxnState::kPreparing;
+    Ino src_parent_ino = 0;
+    std::uint32_t src_bucket = 0;
+    std::string src_name;
+    Ino dst_parent_ino = 0;
+    std::uint32_t dst_bucket = 0;
+    std::string dst_name;
+    Ino target_ino = 0;
+    FileType target_type = FileType::kUnknown;
+    Ino replaced_ino = 0;
+    FileType replaced_type = FileType::kUnknown;
+    std::string orig_src_dentry;
+    std::string locked_src_dentry;
+    bool holds_dir_lock = false;
 };
 
 }  // namespace ffsys

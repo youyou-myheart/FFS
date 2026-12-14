@@ -97,6 +97,7 @@ message DirBucketMetaPB {
   uint64 epoch = 4;
   DirShardState state = 5;
   uint32 splitting_to = 6;
+  bool deleting = 7;         // Set before rmdir/overwrite to block concurrent creates (prevents TOCTOU)
 }
 
 // Stored in route_key = "dir:<dir_ino>:<bucket>", key = "d/<name>"
@@ -139,20 +140,25 @@ message InodeAttrPB {
   uint32 dir_shard_count = 21;         // Directories only, default 1
   DirShardState dir_shard_state = 22;
   uint32 dir_splitting_to = 23;
+  uint64 parent_ino = 24;              // Directories only: parent pointer for cycle detection
+  bool deleting = 25;                  // Directories only: frozen for rmdir / rename overwrite
 }
 
-// Stored in route_key = "ino:<ino>", key = "ext/<be64(file_off)>/<be64(gen)>"
+// Stored in route_key = "ino:<ino>", key = "ext/<be64(logical_chunk_idx)>/<be64(gen)>"
+// Extents never cross a fixed 64 MiB logical chunk boundary, guaranteeing lossless range scans.
 message ExtentPB {
   uint64 file_offset = 1;
   uint64 length = 2;
   uint64 commit_gen = 3;
-  string chunk_id = 4;                 // 30-char hex FStore 120-bit Chunk ID
+  string chunk_id = 4;                 // 30-char hex FStore 120-bit Chunk ID (empty when is_hole=true)
   uint64 chunk_offset = 5;
   uint64 blob_seq_id = 6;
   uint32 space_id = 7;
   ChunkState state = 8;
   fixed32 crc32c = 9;
   bool packed = 10;                    // True if shared small-file pack chunk
+  bool is_hole = 11;                   // True for zero/truncate-barrier/punch-hole shadow extent
+  uint64 logical_chunk_idx = 12;       // file_offset / 64MiB
 }
 
 message CapHolderPB {
@@ -213,15 +219,21 @@ message CrossTxnIntentPB {
   CrossTxnOp op = 2;
   CrossTxnState state = 3;
   uint64 src_parent_ino = 4;
+  uint32 src_bucket = 14;
   string src_name = 5;
   uint64 dst_parent_ino = 6;
+  uint32 dst_bucket = 15;
   string dst_name = 7;
   uint64 target_ino = 8;
+  FileType target_type = 16;
   uint64 replaced_ino = 9;
+  FileType replaced_type = 17;
   string session_id = 10;
   uint64 lease_id = 11;
   uint64 created_at_ns = 12;
   uint64 deadline_ns = 13;
+  bytes orig_src_dentry = 18;
+  bytes locked_src_dentry = 19;
 }
 
 // Stored in route_key = "gc:<bucket>", key = "gc/orphan/<be64(ino)>"

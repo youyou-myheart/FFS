@@ -67,6 +67,37 @@ void TestExtentOverlapAndHoles() {
     };
     const auto advice = ffsys::data::ExtentMap::EvaluateCompaction(overwritten, 4096, 32, 0.30);
     unit::check(advice.recommended && advice.dead_ratio >= 0.49, "50% dead bytes must trigger compaction");
+
+    // Zero-shadow hole extent with higher commit_gen suppresses older physical data.
+    std::vector<ffsys::Extent> punched = {
+        {.file_offset = 0, .length = 16384, .commit_gen = 1, .chunk_id = "c0", .chunk_offset = 0},
+        {.file_offset = 4096, .length = 4096, .commit_gen = 2, .is_hole = true},
+    };
+    const auto psegs = ffsys::data::ExtentMap::ResolveRead(punched, 0, 16384, 16384);
+    unit::check(psegs.size() == 3, "punch hole should produce 3 segments");
+    unit::check(!psegs[0].is_hole && psegs[0].length == 4096, "prefix intact");
+    unit::check(psegs[1].is_hole && psegs[1].file_offset == 4096 && psegs[1].length == 4096,
+                "punched middle must resolve as hole");
+    unit::check(!psegs[2].is_hole && psegs[2].chunk_offset == 8192 && psegs[2].length == 8192,
+                "suffix intact");
+
+    // SplitToLogicalSlots never allows an extent to cross a 64 MiB slot boundary.
+    ffsys::Extent spanning{
+        .file_offset = 60ULL * 1024ULL * 1024ULL,
+        .length = 10ULL * 1024ULL * 1024ULL,
+        .chunk_id = "big",
+        .chunk_offset = 1024,
+    };
+    const auto split = ffsys::data::ExtentMap::SplitToLogicalSlots(spanning);
+    unit::check(split.size() == 2, "spanning 64MiB boundary must split into 2 pieces");
+    unit::check(split[0].logical_chunk_idx == 0 && split[0].length == 4ULL * 1024ULL * 1024ULL &&
+                    split[0].chunk_offset == 1024,
+                "slot 0 piece");
+    unit::check(split[1].logical_chunk_idx == 1 &&
+                    split[1].file_offset == 64ULL * 1024ULL * 1024ULL &&
+                    split[1].length == 6ULL * 1024ULL * 1024ULL &&
+                    split[1].chunk_offset == 1024 + 4ULL * 1024ULL * 1024ULL,
+                "slot 1 piece");
 }
 
 }  // namespace

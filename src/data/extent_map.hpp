@@ -28,11 +28,17 @@ struct CompactionAdvice {
     double dead_ratio = 0.0;
 };
 
-// Resolves potentially overlapping log-structured extents (created by random overwrites
-// on top of FStore's append-only chunks) into exact non-overlapping read segments.
-// Higher commit_gen always shadows older extents on overlapping byte intervals.
+// Resolves potentially overlapping log-structured extents (created by random overwrites,
+// truncates, or punch-holes on top of FStore's append-only chunks) into exact
+// non-overlapping read segments. Higher commit_gen always shadows older extents
+// (including is_hole=true shadow extents overriding older physical data).
 class ExtentMap {
 public:
+    // Splits an extent so that no resulting piece crosses a fixed logical_slot_size boundary.
+    static std::vector<Extent> SplitToLogicalSlots(
+        const Extent& ext,
+        std::uint64_t logical_slot_size = kLogicalChunkSize);
+
     static std::vector<ReadSegment> ResolveRead(const std::vector<Extent>& extents,
                                                 std::uint64_t read_offset,
                                                 std::uint64_t read_length,

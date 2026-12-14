@@ -1,16 +1,20 @@
 #include "meta/meta_engine.hpp"
 
 #include "common/encoding.hpp"
+#include "data/extent_map.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <unordered_set>
 
 namespace ffsys::meta {
 
 namespace {
 
-constexpr std::uint32_t kCodecVersion = 1;
+constexpr std::uint32_t kCodecVersion = 2;
 constexpr std::uint64_t kInoBatchSize = 4096;
+constexpr std::size_t kMaxBatchDeletes = 2000;
 
 void AppendU8(std::string& out, std::uint8_t v) { out.push_back(static_cast<char>(v)); }
 
@@ -72,6 +76,17 @@ private:
     std::size_t pos_ = 0;
 };
 
+std::string EncodeU64(std::uint64_t v) {
+    std::string s;
+    AppendU64(s, v);
+    return s;
+}
+
+bool DecodeU64(std::string_view raw, std::uint64_t& v) {
+    Reader r(raw);
+    return r.ReadU64(v);
+}
+
 std::string EncodeInodeAttr(const InodeAttr& a) {
     std::string out;
     AppendU32(out, kCodecVersion);
@@ -95,13 +110,15 @@ std::string EncodeInodeAttr(const InodeAttr& a) {
     AppendU32(out, a.dir_shard_count);
     AppendU8(out, static_cast<std::uint8_t>(a.dir_shard_state));
     AppendU32(out, a.dir_splitting_to);
+    AppendU64(out, a.parent_ino);
+    AppendU8(out, a.deleting ? 1 : 0);
     return out;
 }
 
 bool DecodeInodeAttr(std::string_view raw, InodeAttr& a) {
     Reader r(raw);
     std::uint32_t ver = 0;
-    std::uint8_t t = 0, lt = 0, imm = 0, orph = 0, ds = 0;
+    std::uint8_t t = 0, lt = 0, imm = 0, orph = 0, ds = 0, del = 0;
     if (!r.ReadU32(ver) || ver != kCodecVersion) return false;
     if (!r.ReadU64(a.ino) || !r.ReadU8(t) || !r.ReadU32(a.mode) ||
         !r.ReadU32(a.uid) || !r.ReadU32(a.gid) || !r.ReadU32(a.nlink) ||
@@ -109,7 +126,8 @@ bool DecodeInodeAttr(std::string_view raw, InodeAttr& a) {
         !r.ReadU64(a.ctime_ns) || !r.ReadU64(a.generation) || !r.ReadU8(lt) ||
         !r.ReadU8(imm) || !r.ReadU64(a.primary_blob_seq_id) || !r.ReadU64(a.layout_epoch) ||
         !r.ReadU64(a.next_extent_gen) || !r.ReadU8(orph) || !r.ReadU32(a.dir_shard_count) ||
-        !r.ReadU8(ds) || !r.ReadU32(a.dir_splitting_to)) {
+        !r.ReadU8(ds) || !r.ReadU32(a.dir_splitting_to) || !r.ReadU64(a.parent_ino) ||
+        !r.ReadU8(del)) {
         return false;
     }
     a.type = static_cast<FileType>(t);
@@ -117,6 +135,31 @@ bool DecodeInodeAttr(std::string_view raw, InodeAttr& a) {
     a.immutable = (imm != 0);
     a.orphan = (orph != 0);
     a.dir_shard_state = static_cast<DirShardState>(ds);
+    a.deleting = (del != 0);
+    return true;
+}
+
+std::string EncodeDirBucketMeta(const DirBucketMeta& m) {
+    std::string out;
+    AppendU32(out, kCodecVersion);
+    AppendU64(out, m.dir_ino);
+    AppendU32(out, m.bucket);
+    AppendU32(out, m.shard_count);
+    AppendU64(out, m.epoch);
+    AppendU8(out, m.deleting ? 1 : 0);
+    return out;
+}
+
+bool DecodeDirBucketMeta(std::string_view raw, DirBucketMeta& m) {
+    Reader r(raw);
+    std::uint32_t ver = 0;
+    std::uint8_t del = 0;
+    if (!r.ReadU32(ver) || ver != kCodecVersion) return false;
+    if (!r.ReadU64(m.dir_ino) || !r.ReadU32(m.bucket) || !r.ReadU32(m.shard_count) ||
+        !r.ReadU64(m.epoch) || !r.ReadU8(del)) {
+        return false;
+    }
+    m.deleting = (del != 0);
     return true;
 }
 
@@ -157,38 +200,88 @@ std::string EncodeExtent(const Extent& e) {
     AppendU8(out, static_cast<std::uint8_t>(e.state));
     AppendU32(out, e.crc32c);
     AppendU8(out, e.packed ? 1 : 0);
+    AppendU8(out, e.is_hole ? 1 : 0);
+    AppendU64(out, e.logical_chunk_idx);
     return out;
 }
 
 bool DecodeExtent(std::string_view raw, Extent& e) {
     Reader r(raw);
     std::uint32_t ver = 0;
-    std::uint8_t st = 0, pk = 0;
+    std::uint8_t st = 0, pk = 0, hl = 0;
     if (!r.ReadU32(ver) || ver != kCodecVersion) return false;
     if (!r.ReadU64(e.file_offset) || !r.ReadU64(e.length) || !r.ReadU64(e.commit_gen) ||
         !r.ReadStr(e.chunk_id) || !r.ReadU64(e.chunk_offset) || !r.ReadU64(e.blob_seq_id) ||
-        !r.ReadU32(e.space_id) || !r.ReadU8(st) || !r.ReadU32(e.crc32c) || !r.ReadU8(pk)) {
+        !r.ReadU32(e.space_id) || !r.ReadU8(st) || !r.ReadU32(e.crc32c) || !r.ReadU8(pk) ||
+        !r.ReadU8(hl) || !r.ReadU64(e.logical_chunk_idx)) {
         return false;
     }
     e.state = static_cast<ChunkState>(st);
     e.packed = (pk != 0);
+    e.is_hole = (hl != 0);
     return true;
 }
 
-std::string EncodeU64(std::uint64_t v) {
-    std::string s;
-    AppendU64(s, v);
-    return s;
+std::string EncodeIntent(const CrossTxnIntent& in) {
+    std::string out;
+    AppendU32(out, kCodecVersion);
+    AppendStr(out, in.tx_id);
+    AppendU8(out, static_cast<std::uint8_t>(in.state));
+    AppendU64(out, in.src_parent_ino);
+    AppendU32(out, in.src_bucket);
+    AppendStr(out, in.src_name);
+    AppendU64(out, in.dst_parent_ino);
+    AppendU32(out, in.dst_bucket);
+    AppendStr(out, in.dst_name);
+    AppendU64(out, in.target_ino);
+    AppendU8(out, static_cast<std::uint8_t>(in.target_type));
+    AppendU64(out, in.replaced_ino);
+    AppendU8(out, static_cast<std::uint8_t>(in.replaced_type));
+    AppendStr(out, in.orig_src_dentry);
+    AppendStr(out, in.locked_src_dentry);
+    AppendU8(out, in.holds_dir_lock ? 1 : 0);
+    return out;
 }
 
-bool DecodeU64(std::string_view raw, std::uint64_t& v) {
+bool DecodeIntent(std::string_view raw, CrossTxnIntent& in) {
     Reader r(raw);
-    return r.ReadU64(v);
+    std::uint32_t ver = 0;
+    std::uint8_t st = 0, tt = 0, rt = 0, dl = 0;
+    if (!r.ReadU32(ver) || ver != kCodecVersion) return false;
+    if (!r.ReadStr(in.tx_id) || !r.ReadU8(st) || !r.ReadU64(in.src_parent_ino) ||
+        !r.ReadU32(in.src_bucket) || !r.ReadStr(in.src_name) || !r.ReadU64(in.dst_parent_ino) ||
+        !r.ReadU32(in.dst_bucket) || !r.ReadStr(in.dst_name) || !r.ReadU64(in.target_ino) ||
+        !r.ReadU8(tt) || !r.ReadU64(in.replaced_ino) || !r.ReadU8(rt) ||
+        !r.ReadStr(in.orig_src_dentry) || !r.ReadStr(in.locked_src_dentry) || !r.ReadU8(dl)) {
+        return false;
+    }
+    in.state = static_cast<CrossTxnState>(st);
+    in.target_type = static_cast<FileType>(tt);
+    in.replaced_type = static_cast<FileType>(rt);
+    in.holds_dir_lock = (dl != 0);
+    return true;
 }
 
 bool ValidName(std::string_view name) {
     if (name.empty() || name.size() > 255 || name == "." || name == "..") return false;
     return name.find('/') == std::string_view::npos && name.find('\0') == std::string_view::npos;
+}
+
+bool ParseBe64Hex(std::string_view hex, std::uint64_t& out) {
+    if (hex.size() != 16) return false;
+    std::uint64_t val = 0;
+    for (char c : hex) {
+        val <<= 4U;
+        if (c >= '0' && c <= '9') {
+            val |= static_cast<std::uint64_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            val |= static_cast<std::uint64_t>(10 + (c - 'a'));
+        } else {
+            return false;
+        }
+    }
+    out = val;
+    return true;
 }
 
 }  // namespace
@@ -207,10 +300,262 @@ std::string MetaEngine::NextRequestId(std::string_view tag) {
     return client_id_ + ":" + std::string(tag) + ":" + std::to_string(seq);
 }
 
+Status MetaEngine::InitDirBucketMeta(Ino dir_ino,
+                                     std::uint32_t bucket,
+                                     std::uint32_t shard_count) {
+    DirBucketMeta meta{
+        .dir_ino = dir_ino,
+        .bucket = bucket,
+        .shard_count = shard_count,
+        .epoch = 1,
+        .deleting = false,
+    };
+    backend::ConditionalWriteRequest req;
+    req.route_key = RouteKeys::Dir(dir_ino, bucket);
+    req.request_id = NextRequestId("init-dir-meta");
+    req.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kPut,
+        .key = MetaKeys::DirMeta(),
+        .value = EncodeDirBucketMeta(meta),
+    });
+    auto wr = store_.ConditionalWrite(req);
+    if (!wr) return wr.status();
+    return Status::Ok();
+}
+
+Result<std::pair<DirBucketMeta, std::string>> MetaEngine::GetDirBucketMeta(
+    Ino dir_ino,
+    std::uint32_t bucket) {
+    auto res = store_.Get(RouteKeys::Dir(dir_ino, bucket), MetaKeys::DirMeta());
+    if (!res) return res.status();
+    if (!res.value().value.has_value()) {
+        return Status::Error(ErrorCode::kNotFound, "directory bucket meta missing");
+    }
+    DirBucketMeta meta;
+    if (!DecodeDirBucketMeta(*res.value().value, meta)) {
+        return Status::Error(ErrorCode::kIoError, "corrupt directory bucket meta");
+    }
+    return std::make_pair(meta, *res.value().value);
+}
+
+Status MetaEngine::FreezeEmptyDirectory(Ino dir_ino) {
+    auto attr = GetAttr(dir_ino);
+    if (!attr) return attr.status();
+    if (attr.value().type != FileType::kDirectory) {
+        return Status::Error(ErrorCode::kNotDirectory, "target is not a directory");
+    }
+    const std::uint32_t buckets = std::max<std::uint32_t>(1U, attr.value().dir_shard_count);
+
+    // Step 1: Mark all buckets deleting=true via CAS so concurrent creates are rejected.
+    std::vector<std::uint32_t> frozen_buckets;
+    for (std::uint32_t b = 0; b < buckets; ++b) {
+        auto meta_res = GetDirBucketMeta(dir_ino, b);
+        if (!meta_res) {
+            for (auto fb : frozen_buckets) {
+                (void)UnfreezeDirectory(dir_ino);
+                (void)fb;
+            }
+            return meta_res.status();
+        }
+        auto [meta, raw] = meta_res.value();
+        if (meta.deleting) {
+            return Status::Error(ErrorCode::kNotFound, "directory is already being removed");
+        }
+        meta.deleting = true;
+        ++meta.epoch;
+
+        backend::ConditionalWriteRequest req;
+        req.route_key = RouteKeys::Dir(dir_ino, b);
+        req.request_id = NextRequestId("freeze-dir");
+        req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::DirMeta(),
+            .expected_value = raw,
+        });
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::DirMeta(),
+            .value = EncodeDirBucketMeta(meta),
+        });
+        auto wr = store_.ConditionalWrite(req);
+        if (!wr || !wr.value().matched) {
+            (void)UnfreezeDirectory(dir_ino);
+            if (!wr) return wr.status();
+            return Status::Error(ErrorCode::kConflict, "concurrent directory bucket state change");
+        }
+        frozen_buckets.push_back(b);
+    }
+
+    // Step 2: Re-verify emptiness AFTER freezing. Because all mutations compare
+    // meta.deleting == false, no new entry can be inserted after Step 1.
+    auto children = Readdir(dir_ino);
+    if (!children || !children.value().empty()) {
+        (void)UnfreezeDirectory(dir_ino);
+        if (!children) return children.status();
+        return Status::Error(ErrorCode::kNotEmpty, "directory not empty");
+    }
+    return Status::Ok();
+}
+
+Status MetaEngine::UnfreezeDirectory(Ino dir_ino) {
+    auto attr = GetAttr(dir_ino);
+    if (!attr) return Status::Ok();
+    const std::uint32_t buckets = std::max<std::uint32_t>(1U, attr.value().dir_shard_count);
+    for (std::uint32_t b = 0; b < buckets; ++b) {
+        auto meta_res = GetDirBucketMeta(dir_ino, b);
+        if (!meta_res) continue;
+        auto [meta, raw] = meta_res.value();
+        if (!meta.deleting) continue;
+        meta.deleting = false;
+        ++meta.epoch;
+        backend::ConditionalWriteRequest req;
+        req.route_key = RouteKeys::Dir(dir_ino, b);
+        req.request_id = NextRequestId("unfreeze-dir");
+        req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::DirMeta(),
+            .expected_value = raw,
+        });
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::DirMeta(),
+            .value = EncodeDirBucketMeta(meta),
+        });
+        (void)store_.ConditionalWrite(req);
+    }
+    return Status::Ok();
+}
+
+Status MetaEngine::DestroyFrozenDirectory(Ino dir_ino) {
+    auto attr = GetAttr(dir_ino);
+    const std::uint32_t buckets =
+        attr.ok() ? std::max<std::uint32_t>(1U, attr.value().dir_shard_count) : 1U;
+    for (std::uint32_t b = 0; b < buckets; ++b) {
+        backend::ConditionalWriteRequest del_bucket;
+        del_bucket.route_key = RouteKeys::Dir(dir_ino, b);
+        del_bucket.request_id = NextRequestId("destroy-dir-bucket");
+        del_bucket.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kDelete,
+            .key = MetaKeys::DirMeta(),
+        });
+        (void)store_.ConditionalWrite(del_bucket);
+    }
+
+    backend::ConditionalWriteRequest del_ino;
+    del_ino.route_key = RouteKeys::InoGroup(dir_ino);
+    del_ino.request_id = NextRequestId("destroy-dir-ino");
+    del_ino.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kDelete,
+        .key = MetaKeys::InodeAttr(),
+    });
+    del_ino.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kDelete,
+        .key = MetaKeys::OrphanMark(),
+    });
+    (void)store_.ConditionalWrite(del_ino);
+    return Status::Ok();
+}
+
+Status MetaEngine::AcquireDirRenameLock(std::string_view tx_id) {
+    backend::ConditionalWriteRequest req;
+    req.route_key = RouteKeys::Super();
+    req.request_id = std::string(tx_id) + ":dirlock";
+    req.compares.push_back(backend::KvCompare{
+        .key = MetaKeys::DirRenameLock(),
+        .expected_exists = false,
+    });
+    req.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kPut,
+        .key = MetaKeys::DirRenameLock(),
+        .value = std::string(tx_id),
+    });
+    auto wr = store_.ConditionalWrite(req);
+    if (!wr) return wr.status();
+    if (!wr.value().matched) {
+        return Status::Error(ErrorCode::kBusy, "concurrent directory rename in progress");
+    }
+    return Status::Ok();
+}
+
+Status MetaEngine::ReleaseDirRenameLock(std::string_view tx_id) {
+    backend::ConditionalWriteRequest req;
+    req.route_key = RouteKeys::Super();
+    req.request_id = std::string(tx_id) + ":dirunlock";
+    req.compares.push_back(backend::KvCompare{
+        .key = MetaKeys::DirRenameLock(),
+        .expected_value = std::string(tx_id),
+    });
+    req.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kDelete,
+        .key = MetaKeys::DirRenameLock(),
+    });
+    (void)store_.ConditionalWrite(req);
+    return Status::Ok();
+}
+
+Status MetaEngine::CheckNoCycle(Ino moving_dir_ino, Ino dst_parent_ino) {
+    Ino cur = dst_parent_ino;
+    std::unordered_set<Ino> visited;
+    while (true) {
+        if (cur == moving_dir_ino) {
+            return Status::Error(ErrorCode::kInvalidArgument,
+                                 "cannot move directory into a subdirectory of itself");
+        }
+        if (cur == kRootIno) {
+            return Status::Ok();
+        }
+        if (!visited.insert(cur).second) {
+            return Status::Error(ErrorCode::kIoError, "corrupt directory parent chain");
+        }
+        auto attr = GetAttr(cur);
+        if (!attr) return attr.status();
+        if (attr.value().type != FileType::kDirectory) {
+            return Status::Error(ErrorCode::kNotDirectory, "ancestor is not a directory");
+        }
+        if (attr.value().parent_ino == 0) {
+            return Status::Error(ErrorCode::kIoError, "missing directory parent_ino");
+        }
+        cur = attr.value().parent_ino;
+    }
+}
+
+Status MetaEngine::UpdateDirectoryParent(Ino dir_ino, Ino new_parent_ino) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(RouteKeys::InoGroup(dir_ino), MetaKeys::InodeAttr());
+        if (!raw) return raw.status();
+        if (!raw.value().value.has_value()) {
+            return Status::Error(ErrorCode::kNotFound, "directory inode missing");
+        }
+        InodeAttr attr;
+        if (!DecodeInodeAttr(*raw.value().value, attr)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt directory attr");
+        }
+        if (attr.parent_ino == new_parent_ino) {
+            return Status::Ok();
+        }
+        attr.parent_ino = new_parent_ino;
+        attr.ctime_ns = NowNs();
+
+        backend::ConditionalWriteRequest req;
+        req.route_key = RouteKeys::InoGroup(dir_ino);
+        req.request_id = NextRequestId("set-parent");
+        req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::InodeAttr(),
+            .expected_value = *raw.value().value,
+        });
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::InodeAttr(),
+            .value = EncodeInodeAttr(attr),
+        });
+        auto wr = store_.ConditionalWrite(req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) return Status::Ok();
+    }
+    return Status::Error(ErrorCode::kConflict, "contention updating directory parent_ino");
+}
+
 Status MetaEngine::Format(const FormatOptions& opts) {
     const std::uint64_t now = NowNs();
 
-    // 1. Initialize superblock in fs:super (idempotent check via expected_exists=false).
     backend::ConditionalWriteRequest super_req;
     super_req.route_key = RouteKeys::Super();
     super_req.request_id = NextRequestId("format-super");
@@ -235,7 +580,6 @@ Status MetaEngine::Format(const FormatOptions& opts) {
         return Status::Error(ErrorCode::kAlreadyExists, "filesystem already formatted");
     }
 
-    // 2. Initialize root inode in ino:1.
     InodeAttr root;
     root.ino = kRootIno;
     root.type = FileType::kDirectory;
@@ -245,6 +589,7 @@ Status MetaEngine::Format(const FormatOptions& opts) {
     root.mtime_ns = now;
     root.ctime_ns = now;
     root.dir_shard_count = 1;
+    root.parent_ino = kRootIno;
 
     backend::ConditionalWriteRequest root_req;
     root_req.route_key = RouteKeys::InoGroup(kRootIno);
@@ -265,18 +610,7 @@ Status MetaEngine::Format(const FormatOptions& opts) {
         return Status::Error(ErrorCode::kAlreadyExists, "root inode already exists");
     }
 
-    // 3. Initialize root directory bucket 0 metadata.
-    backend::ConditionalWriteRequest dir_req;
-    dir_req.route_key = RouteKeys::Dir(kRootIno, 0);
-    dir_req.request_id = NextRequestId("format-rootdir");
-    dir_req.mutations.push_back(backend::KvMutation{
-        .op = backend::KvMutation::Op::kPut,
-        .key = MetaKeys::DirMeta(),
-        .value = EncodeU64(1),
-    });
-    auto dir_res = store_.ConditionalWrite(dir_req);
-    if (!dir_res) return dir_res.status();
-    return Status::Ok();
+    return InitDirBucketMeta(kRootIno, 0, 1);
 }
 
 Result<Ino> MetaEngine::AllocateIno() {
@@ -366,28 +700,15 @@ Result<std::vector<Dentry>> MetaEngine::Readdir(Ino dir_ino) {
     const std::uint32_t buckets = std::max<std::uint32_t>(1U, dir_attr.value().dir_shard_count);
     for (std::uint32_t b = 0; b < buckets; ++b) {
         std::optional<std::string> cursor;
-        std::optional<std::uint64_t> rev;
         while (true) {
             backend::KvScanRequest scan;
             scan.route_key = RouteKeys::Dir(dir_ino, b);
             scan.prefix = MetaKeys::DentryPrefix();
             scan.after_key = cursor;
-            scan.expected_group_revision = rev;
             scan.limit = 512;
 
             auto page = store_.Scan(scan);
-            if (!page) {
-                if (page.status().code() == ErrorCode::kConflict) {
-                    // Optimistic scan conflict: restart current bucket scan.
-                    cursor.reset();
-                    rev.reset();
-                    entries.clear();
-                    b = 0;
-                    break;
-                }
-                return page.status();
-            }
-            rev = page.value().group_revision;
+            if (!page) return page.status();
             for (const auto& kv : page.value().entries) {
                 const std::string_view entry_name =
                     std::string_view(kv.key).substr(MetaKeys::DentryPrefix().size());
@@ -419,12 +740,35 @@ Status MetaEngine::CreateInodeAndDentry(Ino parent_ino,
         return Status::Error(ErrorCode::kNotDirectory, "parent is not a directory");
     }
 
+    const std::uint32_t bucket = DirBucketFor(name, parent.value().dir_shard_count);
+    auto parent_meta_res = GetDirBucketMeta(parent_ino, bucket);
+    if (!parent_meta_res) return parent_meta_res.status();
+    const auto [parent_meta, parent_meta_raw] = parent_meta_res.value();
+    if (parent_meta.deleting) {
+        return Status::Error(ErrorCode::kNotFound, "parent directory is being deleted");
+    }
+
     auto ino_res = AllocateIno();
     if (!ino_res) return ino_res.status();
     const Ino child_ino = ino_res.value();
     const std::uint64_t now = NowNs();
 
-    // Step 1: Create orphan-marked inode in its own route_key = ino:<child_ino>.
+    // Step 1a: Register orphan GC record BEFORE creating inode so crash at any
+    // point is discoverable by GC without leaking FMeta memory.
+    {
+        backend::ConditionalWriteRequest gc_reg;
+        gc_reg.route_key = RouteKeys::Gc(GcBucketFor(child_ino));
+        gc_reg.request_id = NextRequestId("reg-orphan");
+        gc_reg.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::OrphanGc(child_ino),
+            .value = EncodeU64(now),
+        });
+        if (auto r = store_.ConditionalWrite(gc_reg); !r) return r.status();
+    }
+
+    // Step 1b: Create inode with a SEPARATE "orphan" marker key so clearing the marker
+    // never overwrites InodeAttr (eliminating the Lost Update race with concurrent writes).
     InodeAttr attr;
     attr.ino = child_ino;
     attr.type = type;
@@ -435,8 +779,9 @@ Status MetaEngine::CreateInodeAndDentry(Ino parent_ino,
     attr.mtime_ns = now;
     attr.ctime_ns = now;
     attr.layout_type = LayoutType::kInline;
-    attr.orphan = true;
+    attr.orphan = false;
     attr.dir_shard_count = 1;
+    attr.parent_ino = (type == FileType::kDirectory) ? parent_ino : 0;
 
     backend::ConditionalWriteRequest ino_req;
     ino_req.route_key = RouteKeys::InoGroup(child_ino);
@@ -450,6 +795,11 @@ Status MetaEngine::CreateInodeAndDentry(Ino parent_ino,
         .key = MetaKeys::InodeAttr(),
         .value = EncodeInodeAttr(attr),
     });
+    ino_req.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kPut,
+        .key = MetaKeys::OrphanMark(),
+        .value = "1",
+    });
     if (symlink_target.has_value()) {
         ino_req.mutations.push_back(backend::KvMutation{
             .op = backend::KvMutation::Op::kPut,
@@ -458,23 +808,38 @@ Status MetaEngine::CreateInodeAndDentry(Ino parent_ino,
         });
     }
     auto ino_wr = store_.ConditionalWrite(ino_req);
-    if (!ino_wr) return ino_wr.status();
-    if (!ino_wr.value().matched) {
+    if (!ino_wr || !ino_wr.value().matched) {
+        backend::ConditionalWriteRequest gc_del;
+        gc_del.route_key = RouteKeys::Gc(GcBucketFor(child_ino));
+        gc_del.request_id = NextRequestId("del-orphan-reg");
+        gc_del.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kDelete,
+            .key = MetaKeys::OrphanGc(child_ino),
+        });
+        (void)store_.ConditionalWrite(gc_del);
+        if (!ino_wr) return ino_wr.status();
         return Status::Error(ErrorCode::kConflict, "inode id collision");
     }
 
-    // Step 2: Atomically insert dentry in parent dir bucket (single-group CAS).
-    const std::uint32_t bucket = DirBucketFor(name, parent.value().dir_shard_count);
+    if (type == FileType::kDirectory) {
+        if (auto st = InitDirBucketMeta(child_ino, 0, 1); !st) return st;
+    }
+
+    // Step 2: Atomically insert dentry in parent dir bucket, comparing BOTH
+    // meta (not deleting!) and d/<name> absent.
     Dentry dentry{
         .name = std::string(name),
         .child_ino = child_ino,
         .type = type,
         .generation = attr.generation,
     };
-
     backend::ConditionalWriteRequest dir_req;
     dir_req.route_key = RouteKeys::Dir(parent_ino, bucket);
     dir_req.request_id = NextRequestId("create-dentry");
+    dir_req.compares.push_back(backend::KvCompare{
+        .key = MetaKeys::DirMeta(),
+        .expected_value = parent_meta_raw,
+    });
     dir_req.compares.push_back(backend::KvCompare{
         .key = MetaKeys::Dentry(name),
         .expected_exists = false,
@@ -487,30 +852,46 @@ Status MetaEngine::CreateInodeAndDentry(Ino parent_ino,
 
     auto dir_wr = store_.ConditionalWrite(dir_req);
     if (!dir_wr || !dir_wr.value().matched) {
-        // Compensate: remove unlinked orphan inode.
-        backend::ConditionalWriteRequest cleanup;
-        cleanup.route_key = RouteKeys::InoGroup(child_ino);
-        cleanup.request_id = NextRequestId("cleanup-orphan");
-        cleanup.mutations.push_back(backend::KvMutation{
+        if (type == FileType::kDirectory) {
+            (void)DestroyFrozenDirectory(child_ino);
+        } else {
+            (void)ReclaimInode(child_ino);
+        }
+        backend::ConditionalWriteRequest gc_del;
+        gc_del.route_key = RouteKeys::Gc(GcBucketFor(child_ino));
+        gc_del.request_id = NextRequestId("del-orphan-fail");
+        gc_del.mutations.push_back(backend::KvMutation{
             .op = backend::KvMutation::Op::kDelete,
-            .key = MetaKeys::InodeAttr(),
+            .key = MetaKeys::OrphanGc(child_ino),
         });
-        (void)store_.ConditionalWrite(cleanup);
+        (void)store_.ConditionalWrite(gc_del);
+
         if (!dir_wr) return dir_wr.status();
+        if (dir_wr.value().failed_key == MetaKeys::DirMeta()) {
+            return Status::Error(ErrorCode::kNotFound, "parent directory deleted concurrently");
+        }
         return Status::Error(ErrorCode::kAlreadyExists, "dentry already exists");
     }
 
-    // Step 3: Clear orphan flag on child inode.
-    attr.orphan = false;
+    // Step 3: Remove ONLY the independent "orphan" marker key & gc registration.
+    // Never touches InodeAttr, so concurrent writes to the new file are never overwritten!
     backend::ConditionalWriteRequest clear_orphan;
     clear_orphan.route_key = RouteKeys::InoGroup(child_ino);
-    clear_orphan.request_id = NextRequestId("clear-orphan");
+    clear_orphan.request_id = NextRequestId("clear-orphan-mark");
     clear_orphan.mutations.push_back(backend::KvMutation{
-        .op = backend::KvMutation::Op::kPut,
-        .key = MetaKeys::InodeAttr(),
-        .value = EncodeInodeAttr(attr),
+        .op = backend::KvMutation::Op::kDelete,
+        .key = MetaKeys::OrphanMark(),
     });
     (void)store_.ConditionalWrite(clear_orphan);
+
+    backend::ConditionalWriteRequest gc_del;
+    gc_del.route_key = RouteKeys::Gc(GcBucketFor(child_ino));
+    gc_del.request_id = NextRequestId("del-orphan-ok");
+    gc_del.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kDelete,
+        .key = MetaKeys::OrphanGc(child_ino),
+    });
+    (void)store_.ConditionalWrite(gc_del);
 
     if (out_attr != nullptr) *out_attr = attr;
     return Status::Ok();
@@ -553,6 +934,195 @@ Result<std::string> MetaEngine::Readlink(Ino ino) {
     return *res.value().value;
 }
 
+Status MetaEngine::EnqueueBlobGc(std::uint64_t blob_seq_id) {
+    if (blob_seq_id == 0) return Status::Ok();
+    backend::ConditionalWriteRequest gc;
+    gc.route_key = RouteKeys::Gc(GcBucketFor(blob_seq_id));
+    gc.request_id = NextRequestId("enqueue-blob-gc");
+    gc.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kPut,
+        .key = MetaKeys::BlobGc(blob_seq_id),
+        .value = EncodeU64(NowNs()),
+    });
+    auto wr = store_.ConditionalWrite(gc);
+    return wr.ok() ? Status::Ok() : wr.status();
+}
+
+Result<bool> MetaEngine::HasActiveOpens(Ino ino) {
+    backend::KvScanRequest scan;
+    scan.route_key = RouteKeys::InoGroup(ino);
+    scan.prefix = MetaKeys::OpenPrefix();
+    scan.limit = 1;
+    auto page = store_.Scan(scan);
+    if (!page) return page.status();
+    return !page.value().entries.empty();
+}
+
+Status MetaEngine::ReclaimInode(Ino ino) {
+    // Step 1: Scan all ext/* keys, collect blob_seq_ids for physical DeleteBlob GC,
+    // and delete all ext/* keys in bounded batches so no KV garbage leaks in FMeta.
+    std::unordered_set<std::uint64_t> blobs_to_gc;
+    while (true) {
+        backend::KvScanRequest scan;
+        scan.route_key = RouteKeys::InoGroup(ino);
+        scan.prefix = MetaKeys::ExtentPrefix();
+        scan.limit = 512;
+        auto page = store_.Scan(scan);
+        if (!page) return page.status();
+        if (page.value().entries.empty()) break;
+
+        backend::ConditionalWriteRequest del_ext;
+        del_ext.route_key = RouteKeys::InoGroup(ino);
+        del_ext.request_id = NextRequestId("reclaim-ext");
+        for (const auto& kv : page.value().entries) {
+            Extent ext;
+            if (DecodeExtent(kv.value, ext) && !ext.is_hole && ext.blob_seq_id != 0) {
+                blobs_to_gc.insert(ext.blob_seq_id);
+            }
+            del_ext.mutations.push_back(backend::KvMutation{
+                .op = backend::KvMutation::Op::kDelete,
+                .key = kv.key,
+            });
+        }
+        auto wr = store_.ConditionalWrite(del_ext);
+        if (!wr) return wr.status();
+    }
+
+    for (std::uint64_t seq : blobs_to_gc) {
+        if (auto st = EnqueueBlobGc(seq); !st) return st;
+    }
+
+    // Step 2: Delete core inode keys.
+    backend::ConditionalWriteRequest del_core;
+    del_core.route_key = RouteKeys::InoGroup(ino);
+    del_core.request_id = NextRequestId("reclaim-ino");
+    for (const std::string& k : {MetaKeys::InodeAttr(), MetaKeys::InlineData(),
+                                 MetaKeys::SymlinkTarget(), MetaKeys::OrphanMark(),
+                                 MetaKeys::Caps()}) {
+        del_core.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kDelete,
+            .key = k,
+        });
+    }
+    auto wr = store_.ConditionalWrite(del_core);
+    if (!wr) return wr.status();
+
+    // Clear orphan gc entry if present.
+    backend::ConditionalWriteRequest del_gc;
+    del_gc.route_key = RouteKeys::Gc(GcBucketFor(ino));
+    del_gc.request_id = NextRequestId("clear-orphan-gc");
+    del_gc.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kDelete,
+        .key = MetaKeys::OrphanGc(ino),
+    });
+    (void)store_.ConditionalWrite(del_gc);
+    return Status::Ok();
+}
+
+Status MetaEngine::OpenFile(Ino ino, std::string_view session_id) {
+    if (session_id.empty()) {
+        return Status::Error(ErrorCode::kInvalidArgument, "session_id required");
+    }
+    const std::string route = RouteKeys::InoGroup(ino);
+    const std::string open_key = MetaKeys::OpenRef(session_id);
+
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto attr_raw = store_.Get(route, MetaKeys::InodeAttr());
+        if (!attr_raw) return attr_raw.status();
+        if (!attr_raw.value().value.has_value()) {
+            return Status::Error(ErrorCode::kNotFound, "inode not found");
+        }
+        auto cur_open = store_.Get(route, open_key);
+        if (!cur_open) return cur_open.status();
+
+        std::uint64_t ref_count = 0;
+        if (cur_open.value().value.has_value()) {
+            (void)DecodeU64(*cur_open.value().value, ref_count);
+        }
+
+        backend::ConditionalWriteRequest req;
+        req.route_key = route;
+        req.request_id = NextRequestId("open-file");
+        req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::InodeAttr(),
+            .expected_exists = true,
+        });
+        if (cur_open.value().value.has_value()) {
+            req.compares.push_back(backend::KvCompare{
+                .key = open_key,
+                .expected_value = *cur_open.value().value,
+            });
+        } else {
+            req.compares.push_back(backend::KvCompare{
+                .key = open_key,
+                .expected_exists = false,
+            });
+        }
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = open_key,
+            .value = EncodeU64(ref_count + 1),
+        });
+        auto wr = store_.ConditionalWrite(req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) return Status::Ok();
+    }
+    return Status::Error(ErrorCode::kConflict, "contention updating open ref");
+}
+
+Status MetaEngine::CloseFile(Ino ino, std::string_view session_id) {
+    if (session_id.empty()) {
+        return Status::Error(ErrorCode::kInvalidArgument, "session_id required");
+    }
+    const std::string route = RouteKeys::InoGroup(ino);
+    const std::string open_key = MetaKeys::OpenRef(session_id);
+
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto cur_open = store_.Get(route, open_key);
+        if (!cur_open) return cur_open.status();
+        if (!cur_open.value().value.has_value()) {
+            return Status::Ok();
+        }
+        std::uint64_t ref_count = 0;
+        (void)DecodeU64(*cur_open.value().value, ref_count);
+
+        backend::ConditionalWriteRequest req;
+        req.route_key = route;
+        req.request_id = NextRequestId("close-file");
+        req.compares.push_back(backend::KvCompare{
+            .key = open_key,
+            .expected_value = *cur_open.value().value,
+        });
+        if (ref_count <= 1) {
+            req.mutations.push_back(backend::KvMutation{
+                .op = backend::KvMutation::Op::kDelete,
+                .key = open_key,
+            });
+        } else {
+            req.mutations.push_back(backend::KvMutation{
+                .op = backend::KvMutation::Op::kPut,
+                .key = open_key,
+                .value = EncodeU64(ref_count - 1),
+            });
+        }
+        auto wr = store_.ConditionalWrite(req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) {
+            if (ref_count <= 1) {
+                auto attr = GetAttr(ino);
+                if (attr.ok() && attr.value().nlink == 0) {
+                    auto opens = HasActiveOpens(ino);
+                    if (opens.ok() && !opens.value()) {
+                        return ReclaimInode(ino);
+                    }
+                }
+            }
+            return Status::Ok();
+        }
+    }
+    return Status::Error(ErrorCode::kConflict, "contention closing file");
+}
+
 Status MetaEngine::AdjustNlink(Ino ino, std::int32_t delta, bool reject_directory) {
     for (int attempt = 0; attempt < 8; ++attempt) {
         auto raw = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::InodeAttr());
@@ -571,6 +1141,8 @@ Status MetaEngine::AdjustNlink(Ino ino, std::int32_t delta, bool reject_director
         attr.nlink = updated < 0 ? 0U : static_cast<std::uint32_t>(updated);
         attr.ctime_ns = NowNs();
 
+        // Always persist nlink=0 first rather than blindly deleting attr,
+        // so active open handles keep reading/writing (POSIX unlink-while-open).
         backend::ConditionalWriteRequest req;
         req.route_key = RouteKeys::InoGroup(ino);
         req.request_id = NextRequestId("adjust-nlink");
@@ -578,33 +1150,24 @@ Status MetaEngine::AdjustNlink(Ino ino, std::int32_t delta, bool reject_director
             .key = MetaKeys::InodeAttr(),
             .expected_value = *raw.value().value,
         });
-        if (attr.nlink == 0) {
-            req.mutations.push_back(backend::KvMutation{
-                .op = backend::KvMutation::Op::kDelete,
-                .key = MetaKeys::InodeAttr(),
-            });
-            req.mutations.push_back(backend::KvMutation{
-                .op = backend::KvMutation::Op::kDelete,
-                .key = MetaKeys::InlineData(),
-            });
-            req.mutations.push_back(backend::KvMutation{
-                .op = backend::KvMutation::Op::kDelete,
-                .key = MetaKeys::SymlinkTarget(),
-            });
-        } else {
-            req.mutations.push_back(backend::KvMutation{
-                .op = backend::KvMutation::Op::kPut,
-                .key = MetaKeys::InodeAttr(),
-                .value = EncodeInodeAttr(attr),
-            });
-        }
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::InodeAttr(),
+            .value = EncodeInodeAttr(attr),
+        });
         auto wr = store_.ConditionalWrite(req);
         if (!wr) return wr.status();
         if (wr.value().matched) {
             if (attr.nlink == 0) {
+                auto opens = HasActiveOpens(ino);
+                if (!opens) return opens.status();
+                if (!opens.value()) {
+                    return ReclaimInode(ino);
+                }
+                // Still open by >=1 session: register in gc/orphan for crash recovery.
                 backend::ConditionalWriteRequest gc;
                 gc.route_key = RouteKeys::Gc(GcBucketFor(ino));
-                gc.request_id = NextRequestId("enqueue-gc");
+                gc.request_id = NextRequestId("enqueue-open-orphan");
                 gc.mutations.push_back(backend::KvMutation{
                     .op = backend::KvMutation::Op::kPut,
                     .key = MetaKeys::OrphanGc(ino),
@@ -632,18 +1195,23 @@ Status MetaEngine::Link(Ino target_ino, Ino dst_parent_ino, std::string_view dst
         return Status::Error(ErrorCode::kNotDirectory, "destination parent is not a directory");
     }
 
+    const std::uint32_t bucket = DirBucketFor(dst_name, parent.value().dir_shard_count);
+    auto parent_meta_res = GetDirBucketMeta(dst_parent_ino, bucket);
+    if (!parent_meta_res) return parent_meta_res.status();
+    const auto [parent_meta, parent_meta_raw] = parent_meta_res.value();
+    if (parent_meta.deleting) {
+        return Status::Error(ErrorCode::kNotFound, "destination directory is being deleted");
+    }
+
     auto target = GetAttr(target_ino);
     if (!target) return target.status();
     if (target.value().type == FileType::kDirectory) {
         return Status::Error(ErrorCode::kIsDirectory, "hard link on directory is forbidden");
     }
 
-    // Step 1: Increment nlink on target_ino first.
     auto inc = AdjustNlink(target_ino, +1, true);
     if (!inc) return inc;
 
-    // Step 2: Atomically insert destination dentry.
-    const std::uint32_t bucket = DirBucketFor(dst_name, parent.value().dir_shard_count);
     Dentry dentry{
         .name = std::string(dst_name),
         .child_ino = target_ino,
@@ -653,6 +1221,10 @@ Status MetaEngine::Link(Ino target_ino, Ino dst_parent_ino, std::string_view dst
     backend::ConditionalWriteRequest req;
     req.route_key = RouteKeys::Dir(dst_parent_ino, bucket);
     req.request_id = NextRequestId("link-dentry");
+    req.compares.push_back(backend::KvCompare{
+        .key = MetaKeys::DirMeta(),
+        .expected_value = parent_meta_raw,
+    });
     req.compares.push_back(backend::KvCompare{
         .key = MetaKeys::Dentry(dst_name),
         .expected_exists = false,
@@ -667,6 +1239,9 @@ Status MetaEngine::Link(Ino target_ino, Ino dst_parent_ino, std::string_view dst
     if (!wr || !wr.value().matched) {
         (void)DecrementNlink(target_ino);
         if (!wr) return wr.status();
+        if (wr.value().failed_key == MetaKeys::DirMeta()) {
+            return Status::Error(ErrorCode::kNotFound, "destination directory deleted concurrently");
+        }
         return Status::Error(ErrorCode::kAlreadyExists, "destination dentry already exists");
     }
     return Status::Ok();
@@ -697,6 +1272,9 @@ Status MetaEngine::Unlink(Ino parent_ino, std::string_view name) {
     if (d.type == FileType::kDirectory) {
         return Status::Error(ErrorCode::kIsDirectory, "use rmdir to remove directories");
     }
+    if (!d.pending_tx_id.empty()) {
+        return Status::Error(ErrorCode::kBusy, "dentry locked by pending rename");
+    }
 
     backend::ConditionalWriteRequest req;
     req.route_key = route;
@@ -723,20 +1301,28 @@ Status MetaEngine::Rmdir(Ino parent_ino, std::string_view name) {
     if (entry.value().type != FileType::kDirectory) {
         return Status::Error(ErrorCode::kNotDirectory, "target is not a directory");
     }
-    auto children = Readdir(entry.value().child_ino);
-    if (!children) return children.status();
-    if (!children.value().empty()) {
-        return Status::Error(ErrorCode::kNotEmpty, "directory not empty");
+    if (!entry.value().pending_tx_id.empty()) {
+        return Status::Error(ErrorCode::kBusy, "directory locked by pending rename");
+    }
+
+    // Freeze child directory FIRST and re-verify emptiness AFTER freezing.
+    // Eliminates the rmdir-vs-create TOCTOU orphan race completely.
+    if (auto st = FreezeEmptyDirectory(entry.value().child_ino); !st) {
+        return st;
     }
 
     auto parent = GetAttr(parent_ino);
-    if (!parent) return parent.status();
+    if (!parent) {
+        (void)UnfreezeDirectory(entry.value().child_ino);
+        return parent.status();
+    }
     const std::uint32_t bucket = DirBucketFor(name, parent.value().dir_shard_count);
     const std::string route = RouteKeys::Dir(parent_ino, bucket);
     const std::string key = MetaKeys::Dentry(name);
 
     auto cur = store_.Get(route, key);
     if (!cur || !cur.value().value.has_value()) {
+        (void)UnfreezeDirectory(entry.value().child_ino);
         return Status::Error(ErrorCode::kNotFound, "directory entry disappeared");
     }
 
@@ -752,21 +1338,13 @@ Status MetaEngine::Rmdir(Ino parent_ino, std::string_view name) {
         .key = key,
     });
     auto wr = store_.ConditionalWrite(req);
-    if (!wr) return wr.status();
-    if (!wr.value().matched) {
+    if (!wr || !wr.value().matched) {
+        (void)UnfreezeDirectory(entry.value().child_ino);
+        if (!wr) return wr.status();
         return Status::Error(ErrorCode::kConflict, "concurrent mutation during rmdir");
     }
 
-    // Remove directory inode.
-    backend::ConditionalWriteRequest del_ino;
-    del_ino.route_key = RouteKeys::InoGroup(entry.value().child_ino);
-    del_ino.request_id = NextRequestId("rmdir-ino");
-    del_ino.mutations.push_back(backend::KvMutation{
-        .op = backend::KvMutation::Op::kDelete,
-        .key = MetaKeys::InodeAttr(),
-    });
-    (void)store_.ConditionalWrite(del_ino);
-    return Status::Ok();
+    return DestroyFrozenDirectory(entry.value().child_ino);
 }
 
 Status MetaEngine::RenameSameBucket(Ino dir_ino,
@@ -784,26 +1362,38 @@ Status MetaEngine::RenameSameBucket(Ino dir_ino,
     if (!src_get.value().value.has_value()) {
         return Status::Error(ErrorCode::kNotFound, "source dentry not found");
     }
+    Dentry src_dentry;
+    if (!DecodeDentry(src_name, *src_get.value().value, src_dentry)) {
+        return Status::Error(ErrorCode::kIoError, "corrupt src dentry");
+    }
+    if (!src_dentry.pending_tx_id.empty()) {
+        return Status::Error(ErrorCode::kBusy, "source dentry locked by pending rename");
+    }
+
     auto dst_get = store_.Get(route, dst_key);
     if (!dst_get) return dst_get.status();
 
-    std::optional<Ino> replaced_ino;
+    std::optional<std::pair<Ino, FileType>> replaced;
     if (dst_get.value().value.has_value()) {
         Dentry dst_dentry;
         if (!DecodeDentry(dst_name, *dst_get.value().value, dst_dentry)) {
             return Status::Error(ErrorCode::kIoError, "corrupt dst dentry");
         }
+        // POSIX type compatibility checks.
+        if (src_dentry.type == FileType::kDirectory && dst_dentry.type != FileType::kDirectory) {
+            return Status::Error(ErrorCode::kNotDirectory, "cannot overwrite non-dir with dir");
+        }
+        if (src_dentry.type != FileType::kDirectory && dst_dentry.type == FileType::kDirectory) {
+            return Status::Error(ErrorCode::kIsDirectory, "cannot overwrite dir with non-dir");
+        }
         if (dst_dentry.type == FileType::kDirectory) {
-            auto children = Readdir(dst_dentry.child_ino);
-            if (!children) return children.status();
-            if (!children.value().empty()) {
-                return Status::Error(ErrorCode::kNotEmpty, "target directory not empty");
+            if (auto st = FreezeEmptyDirectory(dst_dentry.child_ino); !st) {
+                return st;
             }
         }
-        replaced_ino = dst_dentry.child_ino;
+        replaced = std::make_pair(dst_dentry.child_ino, dst_dentry.type);
     }
 
-    // Single-group atomic CAS: move src -> dst in 1 RTT!
     backend::ConditionalWriteRequest req;
     req.route_key = route;
     req.request_id = NextRequestId("rename-same");
@@ -833,13 +1423,116 @@ Status MetaEngine::RenameSameBucket(Ino dir_ino,
     });
 
     auto wr = store_.ConditionalWrite(req);
-    if (!wr) return wr.status();
-    if (!wr.value().matched) {
+    if (!wr || !wr.value().matched) {
+        if (replaced.has_value() && replaced->second == FileType::kDirectory) {
+            (void)UnfreezeDirectory(replaced->first);
+        }
+        if (!wr) return wr.status();
         return Status::Error(ErrorCode::kConflict, "concurrent modification during rename");
     }
-    if (replaced_ino.has_value()) {
-        (void)DecrementNlink(*replaced_ino);
+    if (replaced.has_value()) {
+        if (replaced->second == FileType::kDirectory) {
+            (void)DestroyFrozenDirectory(replaced->first);
+        } else {
+            (void)DecrementNlink(replaced->first);
+        }
     }
+    return Status::Ok();
+}
+
+Status MetaEngine::FinishCommittedIntent(const CrossTxnIntent& intent) {
+    const std::string src_route = RouteKeys::Dir(intent.src_parent_ino, intent.src_bucket);
+    const std::string src_key = MetaKeys::Dentry(intent.src_name);
+    const std::string tx_route = RouteKeys::Tx(TxBucketFor(intent.tx_id));
+    const std::string tx_key = MetaKeys::TxIntent(intent.tx_id);
+
+    // 1. If moving a directory, update its parent_ino pointer idempotently.
+    if (intent.target_type == FileType::kDirectory) {
+        (void)UpdateDirectoryParent(intent.target_ino, intent.dst_parent_ino);
+    }
+
+    // 2. Delete locked source dentry (compare locked value so never deletes a newer entry).
+    backend::ConditionalWriteRequest del_src;
+    del_src.route_key = src_route;
+    del_src.request_id = intent.tx_id + ":delsrc";
+    del_src.compares.push_back(backend::KvCompare{
+        .key = src_key,
+        .expected_value = intent.locked_src_dentry,
+    });
+    del_src.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kDelete,
+        .key = src_key,
+    });
+    (void)store_.ConditionalWrite(del_src);
+
+    // 3. Clean up replaced destination target (file vs directory handled properly).
+    if (intent.replaced_ino != 0) {
+        if (intent.replaced_type == FileType::kDirectory) {
+            (void)DestroyFrozenDirectory(intent.replaced_ino);
+        } else {
+            (void)DecrementNlink(intent.replaced_ino);
+        }
+    }
+
+    // 4. Release directory rename lock if held.
+    if (intent.holds_dir_lock) {
+        (void)ReleaseDirRenameLock(intent.tx_id);
+    }
+
+    // 5. Remove completed Intent.
+    backend::ConditionalWriteRequest del_intent;
+    del_intent.route_key = tx_route;
+    del_intent.request_id = intent.tx_id + ":done";
+    del_intent.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kDelete,
+        .key = tx_key,
+    });
+    (void)store_.ConditionalWrite(del_intent);
+    return Status::Ok();
+}
+
+Status MetaEngine::RollbackPreparingIntent(const CrossTxnIntent& intent) {
+    const std::string src_route = RouteKeys::Dir(intent.src_parent_ino, intent.src_bucket);
+    const std::string src_key = MetaKeys::Dentry(intent.src_name);
+    const std::string tx_route = RouteKeys::Tx(TxBucketFor(intent.tx_id));
+    const std::string tx_key = MetaKeys::TxIntent(intent.tx_id);
+
+    // 1. Restore source dentry if still locked by this tx_id.
+    if (!intent.locked_src_dentry.empty() && !intent.orig_src_dentry.empty()) {
+        backend::ConditionalWriteRequest unlock;
+        unlock.route_key = src_route;
+        unlock.request_id = intent.tx_id + ":rollback";
+        unlock.compares.push_back(backend::KvCompare{
+            .key = src_key,
+            .expected_value = intent.locked_src_dentry,
+        });
+        unlock.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = src_key,
+            .value = intent.orig_src_dentry,
+        });
+        (void)store_.ConditionalWrite(unlock);
+    }
+
+    // 2. Unfreeze replaced empty directory if frozen before commit.
+    if (intent.replaced_ino != 0 && intent.replaced_type == FileType::kDirectory) {
+        (void)UnfreezeDirectory(intent.replaced_ino);
+    }
+
+    // 3. Release directory rename lock if held.
+    if (intent.holds_dir_lock) {
+        (void)ReleaseDirRenameLock(intent.tx_id);
+    }
+
+    // 4. Remove aborted Intent.
+    backend::ConditionalWriteRequest del_intent;
+    del_intent.route_key = tx_route;
+    del_intent.request_id = intent.tx_id + ":abort-done";
+    del_intent.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kDelete,
+        .key = tx_key,
+    });
+    (void)store_.ConditionalWrite(del_intent);
     return Status::Ok();
 }
 
@@ -857,18 +1550,7 @@ Status MetaEngine::RenameCrossGroup(Ino src_parent,
     const std::string dst_route = RouteKeys::Dir(dst_parent, dst_bucket);
     const std::string dst_key = MetaKeys::Dentry(dst_name);
 
-    // Step 1: Persist PREPARING Intent in tx:<bucket>.
-    backend::ConditionalWriteRequest intent_prep;
-    intent_prep.route_key = tx_route;
-    intent_prep.request_id = tx_id + ":prep";
-    intent_prep.mutations.push_back(backend::KvMutation{
-        .op = backend::KvMutation::Op::kPut,
-        .key = tx_key,
-        .value = "PREPARING",
-    });
-    if (auto r = store_.ConditionalWrite(intent_prep); !r) return r.status();
-
-    // Step 2: Lock source dentry with pending_tx_id.
+    // Inspect source dentry first.
     auto src_get = store_.Get(src_route, src_key);
     if (!src_get) return src_get.status();
     if (!src_get.value().value.has_value()) {
@@ -881,61 +1563,139 @@ Status MetaEngine::RenameCrossGroup(Ino src_parent,
     if (!src_dentry.pending_tx_id.empty()) {
         return Status::Error(ErrorCode::kBusy, "source dentry locked by another rename");
     }
+
+    // Step 1: If moving a directory, serialize directory topology moves and check cycles.
+    bool holds_dir_lock = false;
+    if (src_dentry.type == FileType::kDirectory) {
+        if (auto st = AcquireDirRenameLock(tx_id); !st) return st;
+        holds_dir_lock = true;
+        if (auto st = CheckNoCycle(src_dentry.child_ino, dst_parent); !st) {
+            (void)ReleaseDirRenameLock(tx_id);
+            return st;
+        }
+    }
+
+    auto dst_meta_res = GetDirBucketMeta(dst_parent, dst_bucket);
+    if (!dst_meta_res) {
+        if (holds_dir_lock) (void)ReleaseDirRenameLock(tx_id);
+        return dst_meta_res.status();
+    }
+    const auto [dst_meta, dst_meta_raw] = dst_meta_res.value();
+    if (dst_meta.deleting) {
+        if (holds_dir_lock) (void)ReleaseDirRenameLock(tx_id);
+        return Status::Error(ErrorCode::kNotFound, "destination directory is being deleted");
+    }
+
     Dentry locked_src = src_dentry;
     locked_src.pending_tx_id = tx_id;
     const std::string locked_src_val = EncodeDentry(locked_src);
 
-    backend::ConditionalWriteRequest lock_req;
-    lock_req.route_key = src_route;
-    lock_req.request_id = tx_id + ":lock";
-    lock_req.compares.push_back(backend::KvCompare{
-        .key = src_key,
-        .expected_value = *src_get.value().value,
-    });
-    lock_req.mutations.push_back(backend::KvMutation{
-        .op = backend::KvMutation::Op::kPut,
-        .key = src_key,
-        .value = locked_src_val,
-    });
-    auto lock_wr = store_.ConditionalWrite(lock_req);
-    if (!lock_wr) return lock_wr.status();
-    if (!lock_wr.value().matched) {
-        return Status::Error(ErrorCode::kConflict, "source dentry changed during rename lock");
+    CrossTxnIntent intent{
+        .tx_id = tx_id,
+        .state = CrossTxnState::kPreparing,
+        .src_parent_ino = src_parent,
+        .src_bucket = src_bucket,
+        .src_name = std::string(src_name),
+        .dst_parent_ino = dst_parent,
+        .dst_bucket = dst_bucket,
+        .dst_name = std::string(dst_name),
+        .target_ino = src_dentry.child_ino,
+        .target_type = src_dentry.type,
+        .replaced_ino = 0,
+        .replaced_type = FileType::kUnknown,
+        .orig_src_dentry = *src_get.value().value,
+        .locked_src_dentry = locked_src_val,
+        .holds_dir_lock = holds_dir_lock,
+    };
+
+    // Step 2: Persist FULL PREPARING Intent BEFORE locking source dentry.
+    {
+        backend::ConditionalWriteRequest intent_prep;
+        intent_prep.route_key = tx_route;
+        intent_prep.request_id = tx_id + ":prep";
+        intent_prep.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = tx_key,
+            .value = EncodeIntent(intent),
+        });
+        if (auto r = store_.ConditionalWrite(intent_prep); !r) {
+            if (holds_dir_lock) (void)ReleaseDirRenameLock(tx_id);
+            return r.status();
+        }
     }
 
-    // Step 3 (Commit Point): Atomically install destination dentry.
+    // Step 3: Lock source dentry with pending_tx_id.
+    {
+        backend::ConditionalWriteRequest lock_req;
+        lock_req.route_key = src_route;
+        lock_req.request_id = tx_id + ":lock";
+        lock_req.compares.push_back(backend::KvCompare{
+            .key = src_key,
+            .expected_value = intent.orig_src_dentry,
+        });
+        lock_req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = src_key,
+            .value = locked_src_val,
+        });
+        auto lock_wr = store_.ConditionalWrite(lock_req);
+        if (!lock_wr || !lock_wr.value().matched) {
+            (void)RollbackPreparingIntent(intent);
+            if (!lock_wr) return lock_wr.status();
+            return Status::Error(ErrorCode::kConflict, "source dentry changed during rename lock");
+        }
+    }
+
+    if (rename_fault_point_ == RenameFaultPoint::kAfterLockSrcBeforeDst) {
+        return Status::Error(ErrorCode::kIoError, "injected crash before rename commit point");
+    }
+
+    // Step 4: Inspect destination and freeze empty target dir if overwriting a directory.
     auto dst_get = store_.Get(dst_route, dst_key);
-    if (!dst_get) return dst_get.status();
-    std::optional<Ino> replaced_ino;
+    if (!dst_get) {
+        (void)RollbackPreparingIntent(intent);
+        return dst_get.status();
+    }
     if (dst_get.value().value.has_value()) {
         Dentry old_dst;
         if (!DecodeDentry(dst_name, *dst_get.value().value, old_dst)) {
+            (void)RollbackPreparingIntent(intent);
             return Status::Error(ErrorCode::kIoError, "corrupt dst dentry");
         }
+        if (src_dentry.type == FileType::kDirectory && old_dst.type != FileType::kDirectory) {
+            (void)RollbackPreparingIntent(intent);
+            return Status::Error(ErrorCode::kNotDirectory, "cannot overwrite non-dir with dir");
+        }
+        if (src_dentry.type != FileType::kDirectory && old_dst.type == FileType::kDirectory) {
+            (void)RollbackPreparingIntent(intent);
+            return Status::Error(ErrorCode::kIsDirectory, "cannot overwrite dir with non-dir");
+        }
         if (old_dst.type == FileType::kDirectory) {
-            auto children = Readdir(old_dst.child_ino);
-            if (!children) return children.status();
-            if (!children.value().empty()) {
-                // Rollback lock on source before returning ENOTEMPTY.
-                backend::ConditionalWriteRequest unlock;
-                unlock.route_key = src_route;
-                unlock.request_id = tx_id + ":unlock";
-                unlock.compares.push_back(backend::KvCompare{
-                    .key = src_key,
-                    .expected_value = locked_src_val,
-                });
-                unlock.mutations.push_back(backend::KvMutation{
-                    .op = backend::KvMutation::Op::kPut,
-                    .key = src_key,
-                    .value = *src_get.value().value,
-                });
-                (void)store_.ConditionalWrite(unlock);
-                return Status::Error(ErrorCode::kNotEmpty, "target directory not empty");
+            if (auto st = FreezeEmptyDirectory(old_dst.child_ino); !st) {
+                (void)RollbackPreparingIntent(intent);
+                return st;
             }
         }
-        replaced_ino = old_dst.child_ino;
+        intent.replaced_ino = old_dst.child_ino;
+        intent.replaced_type = old_dst.type;
+
+        // Persist updated replaced target into Intent before Commit Point so crash recovery
+        // knows which replaced inode to clean up or unfreeze.
+        backend::ConditionalWriteRequest update_intent;
+        update_intent.route_key = tx_route;
+        update_intent.request_id = tx_id + ":prep-replaced";
+        update_intent.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = tx_key,
+            .value = EncodeIntent(intent),
+        });
+        if (auto r = store_.ConditionalWrite(update_intent); !r) {
+            (void)RollbackPreparingIntent(intent);
+            return r.status();
+        }
     }
 
+    // Step 5 (Commit Point): Atomically install destination dentry.
     Dentry new_dst = src_dentry;
     new_dst.name.assign(dst_name);
     new_dst.pending_tx_id.clear();
@@ -943,6 +1703,10 @@ Status MetaEngine::RenameCrossGroup(Ino src_parent,
     backend::ConditionalWriteRequest dst_req;
     dst_req.route_key = dst_route;
     dst_req.request_id = tx_id + ":dst";
+    dst_req.compares.push_back(backend::KvCompare{
+        .key = MetaKeys::DirMeta(),
+        .expected_value = dst_meta_raw,
+    });
     if (dst_get.value().value.has_value()) {
         dst_req.compares.push_back(backend::KvCompare{
             .key = dst_key,
@@ -962,64 +1726,72 @@ Status MetaEngine::RenameCrossGroup(Ino src_parent,
 
     auto dst_wr = store_.ConditionalWrite(dst_req);
     if (!dst_wr || !dst_wr.value().matched) {
-        // Rollback lock on src.
-        backend::ConditionalWriteRequest unlock;
-        unlock.route_key = src_route;
-        unlock.request_id = tx_id + ":rollback";
-        unlock.compares.push_back(backend::KvCompare{
-            .key = src_key,
-            .expected_value = locked_src_val,
-        });
-        unlock.mutations.push_back(backend::KvMutation{
-            .op = backend::KvMutation::Op::kPut,
-            .key = src_key,
-            .value = *src_get.value().value,
-        });
-        (void)store_.ConditionalWrite(unlock);
+        (void)RollbackPreparingIntent(intent);
         if (!dst_wr) return dst_wr.status();
+        if (dst_wr.value().failed_key == MetaKeys::DirMeta()) {
+            return Status::Error(ErrorCode::kNotFound, "destination directory deleted concurrently");
+        }
         return Status::Error(ErrorCode::kConflict, "dst modified concurrently during rename");
     }
 
-    // Step 4: Mark Intent COMMITTED.
+    if (rename_fault_point_ == RenameFaultPoint::kAfterDstCommitBeforeCleanup) {
+        return Status::Error(ErrorCode::kIoError, "injected crash after rename commit point");
+    }
+
+    // Step 6: Mark Intent COMMITTED and finish cleanup idempotently.
+    intent.state = CrossTxnState::kCommitted;
     backend::ConditionalWriteRequest intent_commit;
     intent_commit.route_key = tx_route;
     intent_commit.request_id = tx_id + ":commit";
     intent_commit.mutations.push_back(backend::KvMutation{
         .op = backend::KvMutation::Op::kPut,
         .key = tx_key,
-        .value = "COMMITTED",
+        .value = EncodeIntent(intent),
     });
     (void)store_.ConditionalWrite(intent_commit);
 
-    // Step 5a: Delete locked source dentry.
-    backend::ConditionalWriteRequest del_src;
-    del_src.route_key = src_route;
-    del_src.request_id = tx_id + ":delsrc";
-    del_src.compares.push_back(backend::KvCompare{
-        .key = src_key,
-        .expected_value = locked_src_val,
-    });
-    del_src.mutations.push_back(backend::KvMutation{
-        .op = backend::KvMutation::Op::kDelete,
-        .key = src_key,
-    });
-    (void)store_.ConditionalWrite(del_src);
+    return FinishCommittedIntent(intent);
+}
 
-    // Step 5b: Decrement nlink on replaced destination inode if any.
-    if (replaced_ino.has_value()) {
-        (void)DecrementNlink(*replaced_ino);
+Result<std::size_t> MetaEngine::RecoverPendingIntents() {
+    std::size_t recovered = 0;
+    for (std::uint32_t b = 0; b < kTxBucketCount; ++b) {
+        backend::KvScanRequest scan;
+        scan.route_key = RouteKeys::Tx(b);
+        scan.prefix = MetaKeys::TxPrefix();
+        scan.limit = 512;
+        auto page = store_.Scan(scan);
+        if (!page) return page.status();
+
+        for (const auto& kv : page.value().entries) {
+            CrossTxnIntent intent;
+            if (!DecodeIntent(kv.value, intent)) {
+                return Status::Error(ErrorCode::kIoError, "corrupt intent during recovery");
+            }
+            bool committed = (intent.state == CrossTxnState::kCommitted);
+            if (!committed) {
+                // Probe Commit Point: check whether destination already points to target_ino.
+                const std::string dst_route = RouteKeys::Dir(intent.dst_parent_ino, intent.dst_bucket);
+                const std::string dst_key = MetaKeys::Dentry(intent.dst_name);
+                auto dst_get = store_.Get(dst_route, dst_key);
+                if (!dst_get) return dst_get.status();
+                if (dst_get.value().value.has_value()) {
+                    Dentry cur_dst;
+                    if (DecodeDentry(intent.dst_name, *dst_get.value().value, cur_dst) &&
+                        cur_dst.child_ino == intent.target_ino) {
+                        committed = true;
+                    }
+                }
+            }
+            if (committed) {
+                if (auto st = FinishCommittedIntent(intent); !st) return st;
+            } else {
+                if (auto st = RollbackPreparingIntent(intent); !st) return st;
+            }
+            ++recovered;
+        }
     }
-
-    // Step 6: Remove completed Intent.
-    backend::ConditionalWriteRequest del_intent;
-    del_intent.route_key = tx_route;
-    del_intent.request_id = tx_id + ":done";
-    del_intent.mutations.push_back(backend::KvMutation{
-        .op = backend::KvMutation::Op::kDelete,
-        .key = tx_key,
-    });
-    (void)store_.ConditionalWrite(del_intent);
-    return Status::Ok();
+    return recovered;
 }
 
 Status MetaEngine::Rename(Ino src_parent,
@@ -1048,7 +1820,7 @@ Status MetaEngine::Rename(Ino src_parent,
 
 Status MetaEngine::PutInline(Ino ino, std::string_view data) {
     if (data.size() > kDefaultInlineMaxBytes) {
-        return Status::Error(ErrorCode::kInvalidArgument, "inline data exceeds 64 KiB limit");
+        return Status::Error(ErrorCode::kInvalidArgument, "inline data exceeds limit");
     }
     auto raw = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::InodeAttr());
     if (!raw) return raw.status();
@@ -1102,6 +1874,12 @@ Result<std::string> MetaEngine::GetInline(Ino ino) {
 }
 
 Result<Gen> MetaEngine::CommitExtent(Ino ino, Extent extent, std::uint64_t new_file_size) {
+    if (extent.length == 0) {
+        return Status::Error(ErrorCode::kInvalidArgument, "extent length must be > 0");
+    }
+    // Enforce invariant: extents NEVER cross a fixed 64 MiB logical chunk boundary.
+    auto pieces = data::ExtentMap::SplitToLogicalSlots(extent, kLogicalChunkSize);
+
     for (int attempt = 0; attempt < 8; ++attempt) {
         auto raw = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::InodeAttr());
         if (!raw) return raw.status();
@@ -1112,8 +1890,8 @@ Result<Gen> MetaEngine::CommitExtent(Ino ino, Extent extent, std::uint64_t new_f
         if (!DecodeInodeAttr(*raw.value().value, attr)) {
             return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
         }
-        const Gen gen = attr.next_extent_gen++;
-        extent.commit_gen = gen;
+        const Gen base_gen = attr.next_extent_gen;
+        attr.next_extent_gen += pieces.size();
         attr.layout_type = LayoutType::kExtentTree;
         if (new_file_size > attr.size) {
             attr.size = new_file_size;
@@ -1133,15 +1911,20 @@ Result<Gen> MetaEngine::CommitExtent(Ino ino, Extent extent, std::uint64_t new_f
             .key = MetaKeys::InodeAttr(),
             .value = EncodeInodeAttr(attr),
         });
-        req.mutations.push_back(backend::KvMutation{
-            .op = backend::KvMutation::Op::kPut,
-            .key = MetaKeys::Extent(extent.file_offset, gen),
-            .value = EncodeExtent(extent),
-        });
+        for (std::size_t i = 0; i < pieces.size(); ++i) {
+            Extent piece = pieces[i];
+            piece.commit_gen = base_gen + i;
+            req.mutations.push_back(backend::KvMutation{
+                .op = backend::KvMutation::Op::kPut,
+                .key = MetaKeys::Extent(piece.logical_chunk_idx, piece.commit_gen),
+                .value = EncodeExtent(piece),
+            });
+        }
+
         auto wr = store_.ConditionalWrite(req);
         if (!wr) return wr.status();
         if (wr.value().matched) {
-            return gen;
+            return base_gen;
         }
     }
     return Status::Error(ErrorCode::kConflict, "contention committing extent");
@@ -1183,57 +1966,256 @@ Result<std::vector<Extent>> MetaEngine::ListExtents(Ino ino) {
     return out;
 }
 
+Result<std::vector<Extent>> MetaEngine::ListExtentsInRange(Ino ino,
+                                                           std::uint64_t offset,
+                                                           std::uint64_t length) {
+    if (length == 0) {
+        return std::vector<Extent>{};
+    }
+    const std::uint64_t first_slot = offset / kLogicalChunkSize;
+    const std::uint64_t last_byte = offset + length - 1;
+    const std::uint64_t last_slot = last_byte / kLogicalChunkSize;
+
+    const std::string start_key = MetaKeys::ExtentSlotPrefix(first_slot);
+    const std::string end_key = MetaKeys::ExtentSlotPrefix(last_slot + 1);
+
+    std::vector<Extent> out;
+    std::optional<std::string> cursor;
+    std::optional<std::uint64_t> rev;
+    while (true) {
+        backend::KvScanRequest scan;
+        scan.route_key = RouteKeys::InoGroup(ino);
+        scan.prefix = MetaKeys::ExtentPrefix();
+        scan.start_key = start_key;
+        scan.end_key = end_key;
+        scan.after_key = cursor;
+        scan.expected_group_revision = rev;
+        scan.limit = 512;
+
+        auto page = store_.Scan(scan);
+        if (!page) {
+            if (page.status().code() == ErrorCode::kConflict) {
+                out.clear();
+                cursor.reset();
+                rev.reset();
+                continue;
+            }
+            return page.status();
+        }
+        rev = page.value().group_revision;
+        for (const auto& kv : page.value().entries) {
+            Extent ext;
+            if (!DecodeExtent(kv.value, ext)) {
+                return Status::Error(ErrorCode::kIoError, "corrupt extent record");
+            }
+            out.push_back(std::move(ext));
+        }
+        if (!page.value().next_after_key.has_value()) break;
+        cursor = page.value().next_after_key;
+    }
+    return out;
+}
+
+Status MetaEngine::PunchHole(Ino ino, std::uint64_t offset, std::uint64_t length) {
+    if (length == 0) return Status::Ok();
+    Extent hole{
+        .file_offset = offset,
+        .length = length,
+        .is_hole = true,
+    };
+    auto res = CommitExtent(ino, hole, 0);
+    return res.ok() ? Status::Ok() : res.status();
+}
+
 Status MetaEngine::Truncate(Ino ino, std::uint64_t new_size) {
-    auto raw = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::InodeAttr());
-    if (!raw) return raw.status();
-    if (!raw.value().value.has_value()) {
-        return Status::Error(ErrorCode::kNotFound, "inode not found");
-    }
-    InodeAttr attr;
-    if (!DecodeInodeAttr(*raw.value().value, attr)) {
-        return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
-    }
-    if (attr.type != FileType::kRegular) {
-        return Status::Error(ErrorCode::kIsDirectory, "cannot truncate non-regular file");
-    }
+    const std::string route = RouteKeys::InoGroup(ino);
 
-    attr.size = new_size;
-    attr.mtime_ns = NowNs();
-    attr.ctime_ns = attr.mtime_ns;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(route, MetaKeys::InodeAttr());
+        if (!raw) return raw.status();
+        if (!raw.value().value.has_value()) {
+            return Status::Error(ErrorCode::kNotFound, "inode not found");
+        }
+        InodeAttr attr;
+        if (!DecodeInodeAttr(*raw.value().value, attr)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
+        }
+        if (attr.type != FileType::kRegular) {
+            return Status::Error(ErrorCode::kIsDirectory, "cannot truncate non-regular file");
+        }
 
-    backend::ConditionalWriteRequest req;
-    req.route_key = RouteKeys::InoGroup(ino);
-    req.request_id = NextRequestId("truncate");
-    req.compares.push_back(backend::KvCompare{
-        .key = MetaKeys::InodeAttr(),
-        .expected_value = *raw.value().value,
-    });
-    req.mutations.push_back(backend::KvMutation{
-        .op = backend::KvMutation::Op::kPut,
-        .key = MetaKeys::InodeAttr(),
-        .value = EncodeInodeAttr(attr),
-    });
+        const std::uint64_t old_size = attr.size;
 
-    if (attr.layout_type == LayoutType::kInline) {
-        auto inl = GetInline(ino);
-        if (!inl) return inl.status();
-        std::string data = std::move(inl.value());
-        if (new_size <= kDefaultInlineMaxBytes) {
-            data.resize(static_cast<std::size_t>(new_size), '\0');
+        // If shrinking a non-inline file, delete all tail extents in slots strictly above
+        // new_size's slot (in bounded batches), and write a zero-shadow extent covering
+        // [new_size, slot_end) in new_size's own slot so a subsequent extend NEVER resurrects
+        // truncated data!
+        if (attr.layout_type != LayoutType::kInline && new_size < old_size) {
+            const std::uint64_t boundary_slot = new_size / kLogicalChunkSize;
+            const std::uint64_t slot_end = (boundary_slot + 1) * kLogicalChunkSize;
+            const std::string tail_start = MetaKeys::ExtentSlotPrefix(boundary_slot + 1);
+
+            // Step A: Delete any extents in slots strictly after boundary_slot.
+            std::unordered_set<std::uint64_t> gc_blobs;
+            while (true) {
+                backend::KvScanRequest scan;
+                scan.route_key = route;
+                scan.prefix = MetaKeys::ExtentPrefix();
+                scan.start_key = tail_start;
+                scan.limit = 512;
+                auto page = store_.Scan(scan);
+                if (!page) return page.status();
+                if (page.value().entries.empty()) break;
+
+                backend::ConditionalWriteRequest del_tail;
+                del_tail.route_key = route;
+                del_tail.request_id = NextRequestId("trunc-del-tail");
+                del_tail.compares.push_back(backend::KvCompare{
+                    .key = MetaKeys::InodeAttr(),
+                    .expected_value = *raw.value().value,
+                });
+                std::size_t count = 0;
+                for (const auto& kv : page.value().entries) {
+                    if (count >= kMaxBatchDeletes) break;
+                    Extent ext;
+                    if (DecodeExtent(kv.value, ext) && !ext.is_hole && ext.blob_seq_id != 0) {
+                        gc_blobs.insert(ext.blob_seq_id);
+                    }
+                    del_tail.mutations.push_back(backend::KvMutation{
+                        .op = backend::KvMutation::Op::kDelete,
+                        .key = kv.key,
+                    });
+                    ++count;
+                }
+                auto dwr = store_.ConditionalWrite(del_tail);
+                if (!dwr) return dwr.status();
+                if (!dwr.value().matched) {
+                    break;  // Concurrent update; outer loop will retry cleanly.
+                }
+            }
+            for (std::uint64_t seq : gc_blobs) {
+                (void)EnqueueBlobGc(seq);
+            }
+
+            // Step B: Atomically update attr.size AND insert a zero-shadow extent
+            // covering [new_size, slot_end) in boundary_slot (if new_size < slot_end).
+            const Gen hole_gen = attr.next_extent_gen++;
+            attr.size = new_size;
+            attr.mtime_ns = NowNs();
+            attr.ctime_ns = attr.mtime_ns;
+
+            backend::ConditionalWriteRequest req;
+            req.route_key = route;
+            req.request_id = NextRequestId("truncate-shrink");
+            req.compares.push_back(backend::KvCompare{
+                .key = MetaKeys::InodeAttr(),
+                .expected_value = *raw.value().value,
+            });
             req.mutations.push_back(backend::KvMutation{
                 .op = backend::KvMutation::Op::kPut,
-                .key = MetaKeys::InlineData(),
-                .value = std::move(data),
+                .key = MetaKeys::InodeAttr(),
+                .value = EncodeInodeAttr(attr),
             });
+            if (new_size < slot_end) {
+                Extent zero_shadow{
+                    .file_offset = new_size,
+                    .length = slot_end - new_size,
+                    .commit_gen = hole_gen,
+                    .is_hole = true,
+                    .logical_chunk_idx = boundary_slot,
+                };
+                req.mutations.push_back(backend::KvMutation{
+                    .op = backend::KvMutation::Op::kPut,
+                    .key = MetaKeys::Extent(boundary_slot, hole_gen),
+                    .value = EncodeExtent(zero_shadow),
+                });
+            }
+
+            auto wr = store_.ConditionalWrite(req);
+            if (!wr) return wr.status();
+            if (wr.value().matched) return Status::Ok();
+            continue;
+        }
+
+        // Extending or inline truncate.
+        attr.size = new_size;
+        attr.mtime_ns = NowNs();
+        attr.ctime_ns = attr.mtime_ns;
+
+        backend::ConditionalWriteRequest req;
+        req.route_key = route;
+        req.request_id = NextRequestId("truncate");
+        req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::InodeAttr(),
+            .expected_value = *raw.value().value,
+        });
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::InodeAttr(),
+            .value = EncodeInodeAttr(attr),
+        });
+
+        if (attr.layout_type == LayoutType::kInline) {
+            auto inl = GetInline(ino);
+            if (!inl) return inl.status();
+            std::string data = std::move(inl.value());
+            if (new_size <= kDefaultInlineMaxBytes) {
+                data.resize(static_cast<std::size_t>(new_size), '\0');
+                req.mutations.push_back(backend::KvMutation{
+                    .op = backend::KvMutation::Op::kPut,
+                    .key = MetaKeys::InlineData(),
+                    .value = std::move(data),
+                });
+            }
+        }
+
+        auto wr = store_.ConditionalWrite(req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) return Status::Ok();
+    }
+    return Status::Error(ErrorCode::kConflict, "concurrent modification during truncate");
+}
+
+Result<std::vector<std::uint64_t>> MetaEngine::ListPendingBlobGcs() {
+    std::vector<std::uint64_t> seqs;
+    for (std::uint32_t b = 0; b < kGcBucketCount; ++b) {
+        backend::KvScanRequest scan;
+        scan.route_key = RouteKeys::Gc(b);
+        scan.prefix = MetaKeys::BlobGcPrefix();
+        scan.limit = 512;
+        auto page = store_.Scan(scan);
+        if (!page) return page.status();
+        for (const auto& kv : page.value().entries) {
+            std::uint64_t seq = 0;
+            const std::string_view hex =
+                std::string_view(kv.key).substr(MetaKeys::BlobGcPrefix().size());
+            if (ParseBe64Hex(hex, seq)) {
+                seqs.push_back(seq);
+            }
         }
     }
+    return seqs;
+}
 
-    auto wr = store_.ConditionalWrite(req);
-    if (!wr) return wr.status();
-    if (!wr.value().matched) {
-        return Status::Error(ErrorCode::kConflict, "concurrent modification during truncate");
+Result<std::vector<Ino>> MetaEngine::ListPendingOrphanGcs() {
+    std::vector<Ino> inos;
+    for (std::uint32_t b = 0; b < kGcBucketCount; ++b) {
+        backend::KvScanRequest scan;
+        scan.route_key = RouteKeys::Gc(b);
+        scan.prefix = MetaKeys::OrphanGcPrefix();
+        scan.limit = 512;
+        auto page = store_.Scan(scan);
+        if (!page) return page.status();
+        for (const auto& kv : page.value().entries) {
+            std::uint64_t ino = 0;
+            const std::string_view hex =
+                std::string_view(kv.key).substr(MetaKeys::OrphanGcPrefix().size());
+            if (ParseBe64Hex(hex, ino)) {
+                inos.push_back(ino);
+            }
+        }
     }
-    return Status::Ok();
+    return inos;
 }
 
 }  // namespace ffsys::meta

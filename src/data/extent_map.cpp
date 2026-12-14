@@ -4,6 +4,39 @@
 
 namespace ffsys::data {
 
+std::vector<Extent> ExtentMap::SplitToLogicalSlots(const Extent& ext,
+                                                   std::uint64_t logical_slot_size) {
+    if (ext.length == 0 || logical_slot_size == 0) {
+        return {};
+    }
+    std::vector<Extent> parts;
+    std::uint64_t cur_off = ext.file_offset;
+    std::uint64_t cur_chunk_off = ext.chunk_offset;
+    std::uint64_t remaining = ext.length;
+    while (remaining > 0) {
+        const std::uint64_t slot_idx = cur_off / logical_slot_size;
+        const std::uint64_t slot_end = (slot_idx + 1) * logical_slot_size;
+        const std::uint64_t take = std::min(remaining, slot_end - cur_off);
+
+        Extent piece = ext;
+        piece.file_offset = cur_off;
+        piece.length = take;
+        piece.logical_chunk_idx = slot_idx;
+        if (!piece.is_hole) {
+            piece.chunk_offset = cur_chunk_off;
+        } else {
+            piece.chunk_id.clear();
+            piece.chunk_offset = 0;
+        }
+        parts.push_back(std::move(piece));
+
+        cur_off += take;
+        cur_chunk_off += take;
+        remaining -= take;
+    }
+    return parts;
+}
+
 std::vector<ReadSegment> ExtentMap::ResolveRead(const std::vector<Extent>& extents,
                                                 std::uint64_t read_offset,
                                                 std::uint64_t read_length,
@@ -55,8 +88,11 @@ std::vector<ReadSegment> ExtentMap::ResolveRead(const std::vector<Extent>& exten
         ReadSegment seg;
         seg.file_offset = seg_start;
         seg.length = seg_end - seg_start;
-        if (winner == nullptr) {
+        if (winner == nullptr || winner->is_hole) {
             seg.is_hole = true;
+            if (winner != nullptr) {
+                seg.commit_gen = winner->commit_gen;
+            }
         } else {
             seg.is_hole = false;
             seg.chunk_id = winner->chunk_id;
@@ -111,7 +147,9 @@ CompactionAdvice ExtentMap::EvaluateCompaction(const std::vector<Extent>& extent
     CompactionAdvice advice;
     advice.total_extents = extents.size();
     for (const auto& ext : extents) {
-        advice.physical_bytes += ext.length;
+        if (!ext.is_hole) {
+            advice.physical_bytes += ext.length;
+        }
     }
 
     const auto live = ResolveRead(extents, 0, file_size, file_size);

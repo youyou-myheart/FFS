@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,24 +42,63 @@ public:
     Status Unlink(Ino parent_ino, std::string_view name);
     Status Rmdir(Ino parent_ino, std::string_view name);
 
+    // Open/Close reference tracking supporting POSIX unlink-while-open semantics.
+    Status OpenFile(Ino ino, std::string_view session_id);
+    Status CloseFile(Ino ino, std::string_view session_id);
+
     // Same-dir same-bucket: single-group atomic CAS (1 RTT).
-    // Cross-dir / cross-bucket: crash-recoverable 6-step Intent state machine.
+    // Cross-dir / cross-bucket: crash-recoverable Intent state machine with cycle
+    // detection and directory freeze protection.
     Status Rename(Ino src_parent, std::string_view src_name,
                   Ino dst_parent, std::string_view dst_name);
 
-    // Inline small-file data stored directly in ino:<ino>/inline (<= 64 KiB).
+    // Scans tx:<0..63> and deterministically rolls forward or rolls back any
+    // unfinished cross-group Rename intents left behind by crashed clients.
+    Result<std::size_t> RecoverPendingIntents();
+
+    // Inline small-file data stored directly in ino:<ino>/inline.
     Status PutInline(Ino ino, std::string_view data);
     Result<std::string> GetInline(Ino ino);
 
-    // Extent commits and logical truncation within ino:<ino>.
+    // Extent commits (automatically split across fixed 64 MiB logical chunk slots),
+    // lossless range queries, logical truncation with zero-shadowing, and hole punching.
     Result<Gen> CommitExtent(Ino ino, Extent extent, std::uint64_t new_file_size);
     Result<std::vector<Extent>> ListExtents(Ino ino);
+    Result<std::vector<Extent>> ListExtentsInRange(Ino ino,
+                                                   std::uint64_t offset,
+                                                   std::uint64_t length);
     Status Truncate(Ino ino, std::uint64_t new_size);
+    Status PunchHole(Ino ino, std::uint64_t offset, std::uint64_t length);
+
+    // Inspection helpers for GC worker & verification tests.
+    Result<std::vector<std::uint64_t>> ListPendingBlobGcs();
+    Result<std::vector<Ino>> ListPendingOrphanGcs();
+
+    // Test hook: allows deterministic crash-recovery testing by simulating client crash
+    // before or after the cross-directory rename Commit Point.
+    enum class RenameFaultPoint : std::uint8_t {
+        kNone = 0,
+        kAfterLockSrcBeforeDst = 1,
+        kAfterDstCommitBeforeCleanup = 2,
+    };
+    void SetRenameFaultPointForTest(RenameFaultPoint point) { rename_fault_point_ = point; }
 
 private:
     Result<Ino> AllocateIno();
     std::string NextRequestId(std::string_view tag);
     static std::uint64_t NowNs();
+
+    Result<std::pair<DirBucketMeta, std::string>> GetDirBucketMeta(Ino dir_ino,
+                                                                   std::uint32_t bucket);
+    Status InitDirBucketMeta(Ino dir_ino, std::uint32_t bucket, std::uint32_t shard_count);
+    Status FreezeEmptyDirectory(Ino dir_ino);
+    Status UnfreezeDirectory(Ino dir_ino);
+    Status DestroyFrozenDirectory(Ino dir_ino);
+
+    Status AcquireDirRenameLock(std::string_view tx_id);
+    Status ReleaseDirRenameLock(std::string_view tx_id);
+    Status CheckNoCycle(Ino moving_dir_ino, Ino dst_parent_ino);
+    Status UpdateDirectoryParent(Ino dir_ino, Ino new_parent_ino);
 
     Status CreateInodeAndDentry(Ino parent_ino,
                                 std::string_view name,
@@ -68,14 +108,21 @@ private:
                                 InodeAttr* out_attr);
     Status DecrementNlink(Ino ino);
     Status AdjustNlink(Ino ino, std::int32_t delta, bool reject_directory);
+    Result<bool> HasActiveOpens(Ino ino);
+    Status ReclaimInode(Ino ino);
+    Status EnqueueBlobGc(std::uint64_t blob_seq_id);
+
     Status RenameSameBucket(Ino dir_ino, std::uint32_t bucket,
                             std::string_view src_name, std::string_view dst_name);
     Status RenameCrossGroup(Ino src_parent, std::uint32_t src_bucket, std::string_view src_name,
                             Ino dst_parent, std::uint32_t dst_bucket, std::string_view dst_name);
+    Status FinishCommittedIntent(const CrossTxnIntent& intent);
+    Status RollbackPreparingIntent(const CrossTxnIntent& intent);
 
     backend::IMetaStore& store_;
     std::string client_id_;
     std::atomic<std::uint64_t> req_seq_{1};
+    RenameFaultPoint rename_fault_point_ = RenameFaultPoint::kNone;
 
     // Client-local batched Inode ID range allocator (4096 IDs per superblock CAS).
     std::mutex ino_mu_;
