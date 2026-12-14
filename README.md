@@ -14,6 +14,7 @@
 - [系统总体架构与 HPC 设计](docs/architecture.md)
 - [元数据 KV Schema、动态目录分片与无跨 Shard 事务协议](docs/metadata_schema.md)
 - [FStore 底座契约与未来演进（RDMA / SPDK / EC / 跨 Shard 事务）](docs/fstore_evolution.md)
+- [测试、故障注入与验收门禁手册](docs/testing.md)
 
 ## 代码目录
 
@@ -38,17 +39,21 @@ FFS/
 └── benchmarks/            (M2+) IOR / mdtest / Checkpoint 基准套件
 ```
 
-## 编译与测试
+## 编译、测试与验收
 
-核心库与内存参考后端测试仅依赖 C++20 编译器与 CMake 3.20+（开启 FStore/FUSE3 适配需在 Linux 上配置对应依赖）：
+核心库与内存参考后端测试仅依赖 C++20 编译器（开启 FStore/FUSE3 适配需在 Linux 上配置对应依赖）：
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
-ctest --test-dir build --output-on-failure
+# 一键运行全部 unit + integration 测试（输出日志与 JUnit XML）
+python3 tools/run_tests.py --build-dir build --suite all
+python3 tools/run_tests.py --build-dir build --skip-build --suite unit
+python3 tools/run_tests.py --build-dir build --skip-build --suite integration
+
+# 运行多轮显式性能验收门禁（输出 raw.json / summary.json）
+python3 tools/run_tests.py --build-dir build --suite gate --gate-rounds 5
 ```
 
-开启完整 FStore 后端与 Protobuf：
+使用 CMake 显式开启完整 FStore 后端与 Protobuf：
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
@@ -56,6 +61,17 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DFFS_ENABLE_FSTORE=ON \
   -DFFS_ENABLE_FUSE=ON
 cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+真实 FStore 5-FServer + 3-FMeta + 1-FMaster 故障接管验收（详见 [测试手册](docs/testing.md)）：
+
+```sh
+python3 -B scripts/fstore-onebox.py \
+  --fstore-source /path/to/FStore \
+  --fstore-build  /path/to/FStore/build \
+  --ffs-test-bin  build/ffs_e2e_test \
+  --output        /tmp/ffs-onebox-run1
 ```
 
 ## CLI 概览

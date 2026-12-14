@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Run FFS end-to-end cluster & failover acceptance against a real FStore onebox.
+
+Modeled after vecdb/scripts/fstore-onebox.py:
+Starts 5 FServers, 3 FMetas, and 1 FMaster, provisions an FFS hot data Space
+and an FFS metadata Pool, and drives staged functional + crash/failover tests:
+  Stage 1: posix-acceptance (namespace, truncate, punch-hole, cross-dir rename, GC)
+  Stage 2: write-before-crash (writes metadata & extents, emits scenario.json)
+  Fault  : SIGKILL active FMeta shard leader + SIGKILL one FServer
+  Stage 3: recover-after-crash (verifies failover, intent recovery, data integrity)
+  Rejoin : Restart killed FServer & FMeta, wait for healthy rejoin
+  Stage 4: recover-after-rejoin (verifies full cluster consistency & GC completion)
+
+Usage:
+  python3 -B scripts/fstore-onebox.py \\
+    --fstore-source /path/to/FStore \\
+    --fstore-build  /path/to/FStore/build \\
+    --ffs-test-bin  /path/to/FFS/build/ffs_e2e_test \\
+    --output        /tmp/ffs-onebox-run1
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fstore-source", type=Path, required=True)
+    parser.add_argument("--fstore-build", type=Path, required=True)
+    parser.add_argument("--ffs-test-bin", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, help="New artifact directory (must not exist)")
+    parser.add_argument("--shards", type=int, default=2, help="Metadata pool shard count")
+    parser.add_argument("--chunk-bytes", type=int, default=64 * 1024 * 1024, help="Hot space chunk size")
+    parser.add_argument("--pgs", type=int, default=32, help="Initial PGs for hot space")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    fstore_src = args.fstore_source.resolve()
+    fstore_build = args.fstore_build.resolve()
+    ffs_test_bin = args.ffs_test_bin.resolve()
+    root = args.output.resolve()
+
+    if not ffs_test_bin.is_file():
+        raise SystemExit(f"Missing FFS E2E test binary: {ffs_test_bin}")
+
+    # Reuse FStore's integration Process/endpoint harness just like vecdb/scripts/fstore-onebox.py.
+    sys.path.insert(0, str(fstore_src / "tests/integration"))
+    orig_argv = sys.argv[:]
+    sys.argv = [sys.argv[0], str(fstore_build)]
+    from fmaster import BUILD, Process, endpoint  # type: ignore
+    sys.argv = orig_argv
+
+    root.mkdir(parents=True, exist_ok=False)
+    addresses = [endpoint() for _ in range(9)]
+    servers, metas = [], []
+
+    topo_lines = ['cluster_id: "ffs-e2e"', "scheduling { replicas: 3 }"]
+    for i in range(5):
+        disk = root / f"disk-{i}"
+        disk.mkdir()
+        servers.append(
+            Process(
+                [BUILD / "chunk_server", disk, addresses[i], f"--server-id=s{i}", "--append-sync=none"],
+                addresses[i],
+                root / f"server-{i}.log",
+            )
+        )
+        topo_lines.append(
+            f'servers {{ id: "s{i}" endpoint: "{addresses[i]}" datacenter: "dc-a" '
+            f'disks {{ id: "d0" path: {json.dumps(str(disk))} }} }}'
+        )
+
+    for i in range(3):
+        topo_lines.append(f'fmetas {{ id: "m{i}" endpoint: "{addresses[6 + i]}" }}')
+        metas.append(
+            Process(
+                [
+                    BUILD / "fmeta",
+                    f'--data-dir={root / f"meta-{i}"}',
+                    f"--listen={addresses[6 + i]}",
+                    f"--node-id=m{i}",
+                    "--cluster-id=ffs-e2e",
+                    "--config-timeout-ms=10000",
+                ],
+                addresses[6 + i],
+                root / f"meta-{i}.log",
+            )
+        )
+
+    topo_lines += [
+        "metadata { routing_version: 2 capacity: 1048576",
+        *(f'voter_endpoints: "{a}"' for a in addresses[:5]),
+        "}",
+    ]
+    topology = root / "topology.pbtxt"
+    topology.write_text("\n".join(topo_lines) + "\n")
+
+    fha = root / "master.pbtxt"
+    fha.write_text(
+        "\n".join(
+            [
+                'node_id: "master"',
+                "bucket_count: 1",
+                "capacity: 1048576",
+                "rpc_timeout_ms: 100",
+                "heartbeat_interval_ms: 100",
+                "election_timeout_ms: 1000",
+                *(f'meta_endpoints: "{a}"' for a in addresses[:5]),
+                'shards { id: 0 root_chunk_id: "master-root" buckets { begin: 0 end: 1 } }',
+            ]
+        )
+        + "\n"
+    )
+
+    master = Process(
+        [
+            BUILD / "fmaster",
+            f'--data-dir={root / "master"}',
+            f"--listen={addresses[5]}",
+            f"--config={topology}",
+            f"--fha-config={fha}",
+            "--heartbeat-interval-ms=100",
+            "--heartbeat-timeout-ms=3000",
+            "--probe-timeout-ms=200",
+            "--recovery-interval-ms=60000",
+        ],
+        addresses[5],
+        root / "master.log",
+    )
+
+    def call_cli(tool, addr, *cli_args):
+        proc = subprocess.run([BUILD / tool, addr, *map(str, cli_args)], capture_output=True, timeout=15)
+        if proc.returncode != 0:
+            raise AssertionError((tool, cli_args, proc.stdout.decode(errors="replace"), proc.stderr.decode(errors="replace")))
+        return json.loads(proc.stdout)
+
+    def cluster_state():
+        return call_cli("fmaster_cli", addresses[5], "list")
+
+    def eventually(fn, reason, timeout=30.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            val = fn()
+            if val:
+                return val
+            time.sleep(0.1)
+        raise AssertionError((reason, cluster_state()))
+
+    def shard_leaders():
+        st = cluster_state()
+        found = {}
+        for m in st["fmetas"]:
+            if m["ready"] and m["online"]:
+                for s in m["shards"]:
+                    if s["leader"] and not s["error"]:
+                        found[s["shard_id"]] = int(m["node_id"][1:])
+        return found
+
+    try:
+        for p in servers + metas + [master]:
+            p.start()
+
+        call_cli("fha_cli", addresses[5], "bootstrap", 0)
+        call_cli("fha_cli", addresses[5], "campaign", 0)
+        eventually(lambda: all(s["online"] for s in cluster_state()["servers"]), "FServers online")
+
+        call_cli(
+            "fmaster_cli",
+            addresses[5],
+            "space-create",
+            "ffs-hot",
+            3,
+            args.chunk_bytes,
+            "--placement=single-dc",
+            f"--initial-pgs={args.pgs}",
+        )
+        pool = call_cli(
+            "fmaster_cli",
+            addresses[5],
+            "pool-create",
+            "ffs-meta",
+            "ffs-hot",
+            f"--shards={args.shards}",
+        )["pool"]
+        expected_shards = set(pool["shard_ids"])
+        eventually(lambda: set(shard_leaders()) == expected_shards, "FMeta shard leaders ready")
+
+        cluster_info = {
+            "master": addresses[5],
+            "fservers": addresses[:5],
+            "fmetas": addresses[6:9],
+            "meta_pool": "ffs-meta",
+            "hot_space": "ffs-hot",
+            "shard_ids": sorted(expected_shards),
+        }
+        (root / "cluster.json").write_text(json.dumps(cluster_info, indent=2) + "\n")
+
+        base_env = dict(
+            os.environ,
+            FFS_TEST_MASTER=addresses[5],
+            FFS_META_POOL="ffs-meta",
+            FFS_HOT_SPACE="ffs-hot",
+            FFS_ARTIFACTS=str(root),
+        )
+
+        def run_stage(stage_name):
+            log_path = root / f"stage-{stage_name}.log"
+            with log_path.open("w") as log:
+                res = subprocess.run(
+                    [str(ffs_test_bin), f"--stage={stage_name}"],
+                    env=dict(base_env, FFS_STAGE=stage_name),
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    timeout=240,
+                )
+            if res.returncode != 0:
+                raise AssertionError((stage_name, log_path.read_text()))
+            print(f"PASS {stage_name}", flush=True)
+
+        run_stage("posix-acceptance")
+        run_stage("write-before-crash")
+
+        # Fault injection: kill active leader of recorded target shard + kill one FServer.
+        scenario_file = root / "scenario.json"
+        if scenario_file.is_file():
+            target_shard = json.loads(scenario_file.read_text())["shard"]
+        else:
+            target_shard = sorted(expected_shards)[0]
+
+        leader_idx = shard_leaders()[target_shard]
+        metas[leader_idx].stop(kill=True)
+        eventually(
+            lambda: shard_leaders().get(target_shard) not in (None, leader_idx),
+            "replacement FMeta shard leader elected",
+        )
+        servers[0].stop(kill=True)
+
+        run_stage("recover-after-crash")
+
+        # Rejoin killed nodes and verify cluster recovery.
+        servers[0].start()
+        metas[leader_idx].start()
+        eventually(lambda: all(s["online"] for s in cluster_state()["servers"]), "FServer rejoin")
+        run_stage("recover-after-rejoin")
+
+        print(
+            "PASS FFS on real FStore onebox: POSIX semantics, failover, FServer outage, and restartable recovery",
+            flush=True,
+        )
+        return 0
+    finally:
+        for p in reversed(servers + metas + [master]):
+            p.stop()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
