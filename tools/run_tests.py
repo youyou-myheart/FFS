@@ -73,6 +73,7 @@ def build_and_run_direct(source: Path, build: Path, suite: str, skip_build: bool
         source / "src/backend/fstore/fstore_backend.cpp",
     ]
     meta_srcs = [source / "src/meta/meta_engine.cpp"]
+    client_srcs = [source / "src/client/file_data_engine.cpp"]
 
     targets = [
         ("test_encoding_and_buffer", "unit", common_srcs + [source / "tests/common/test_encoding_and_buffer.cpp"]),
@@ -80,6 +81,7 @@ def build_and_run_direct(source: Path, build: Path, suite: str, skip_build: bool
         ("test_meta_engine", "unit", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "tests/meta/test_meta_engine.cpp"]),
         ("test_posix_conformance", "integration", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "tests/integration/test_posix_conformance.cpp"]),
         ("test_fault_injection", "integration", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "tests/integration/test_fault_injection.cpp"]),
+        ("test_file_data_engine", "integration", common_srcs + data_srcs + backend_srcs + meta_srcs + client_srcs + [source / "tests/integration/test_file_data_engine.cpp"]),
         ("ffs", "cli", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "src/cli/ffs_cli.cpp"]),
         ("ffs_bench", "bench", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "benchmarks/ffs_bench.cpp"]),
     ]

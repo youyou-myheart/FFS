@@ -6,40 +6,37 @@
 namespace ffsys::data {
 
 PflPolicy PflLayoutEngine::DefaultHpcPolicy() {
-    constexpr std::uint64_t kKiB = 1024ULL;
-    constexpr std::uint64_t kMiB = 1024ULL * 1024ULL;
+    // All non-inline files use uniform 64 MiB logical slots matching MetaEngine's
+    // ext/<be64(logical_chunk_idx)>/<be64(gen)> index. Progressive tiers scale
+    // parallel chunk preallocation width across FStore's 10M global PGs:
+    //   [0, 64 MiB)      : 1-way (single 64 MiB slot, low metadata overhead)
+    //   [64 MiB, 512 MiB): 8-way parallel preallocation across hot NVMe PGs
+    //   [512 MiB, +inf)  : 64-way full-cluster parallel striping for HPC checkpoints
+    constexpr std::uint64_t kSlot = kLogicalChunkSize;
     return PflPolicy{
         .components = {
             PflComponent{
                 .start_offset = 0,
-                .end_offset = 64 * kKiB,
-                .layout_type = LayoutType::kInline,
-                .stripe_count = 0,
-                .stripe_size = 0,
-                .preferred_tier = SpaceTier::kHotReplica,
-            },
-            PflComponent{
-                .start_offset = 64 * kKiB,
-                .end_offset = 4 * kMiB,
+                .end_offset = 1 * kSlot,
                 .layout_type = LayoutType::kStriped,
                 .stripe_count = 1,
-                .stripe_size = 4 * kMiB,
-                .preferred_tier = SpaceTier::kSmallPack,
-            },
-            PflComponent{
-                .start_offset = 4 * kMiB,
-                .end_offset = 512 * kMiB,
-                .layout_type = LayoutType::kStriped,
-                .stripe_count = 4,
-                .stripe_size = 16 * kMiB,
+                .stripe_size = kSlot,
                 .preferred_tier = SpaceTier::kHotReplica,
             },
             PflComponent{
-                .start_offset = 512 * kMiB,
+                .start_offset = 1 * kSlot,
+                .end_offset = 8 * kSlot,
+                .layout_type = LayoutType::kStriped,
+                .stripe_count = 8,
+                .stripe_size = kSlot,
+                .preferred_tier = SpaceTier::kHotReplica,
+            },
+            PflComponent{
+                .start_offset = 8 * kSlot,
                 .end_offset = 0,  // unbounded
                 .layout_type = LayoutType::kStriped,
                 .stripe_count = 64,
-                .stripe_size = 64 * kMiB,
+                .stripe_size = kSlot,
                 .preferred_tier = SpaceTier::kHotReplica,
             },
         },
@@ -57,23 +54,26 @@ Status PflLayoutEngine::Validate(const PflPolicy& policy) {
             return Status::Error(ErrorCode::kInvalidArgument,
                                  "PFL components must be contiguous starting at offset 0");
         }
+        if (c.layout_type == LayoutType::kInline) {
+            return Status::Error(ErrorCode::kInvalidArgument,
+                                 "Inline is whole-file only; PFL components must be striped on 64 MiB slots");
+        }
+        if (c.stripe_count == 0 || c.stripe_size != kLogicalChunkSize) {
+            return Status::Error(ErrorCode::kInvalidArgument,
+                                 "PFL components must use stripe_size == kLogicalChunkSize (64 MiB)");
+        }
         const bool is_last = (i + 1 == policy.components.size());
         if (!is_last) {
-            if (c.end_offset <= c.start_offset) {
+            if (c.end_offset <= c.start_offset || (c.end_offset % kLogicalChunkSize) != 0) {
                 return Status::Error(ErrorCode::kInvalidArgument,
-                                     "non-final PFL component must have end_offset > start_offset");
+                                     "non-final PFL component end_offset must be a positive multiple of 64 MiB");
             }
             expected_start = c.end_offset;
         } else {
-            if (c.end_offset != 0 && c.end_offset <= c.start_offset) {
+            if (c.end_offset != 0 &&
+                (c.end_offset <= c.start_offset || (c.end_offset % kLogicalChunkSize) != 0)) {
                 return Status::Error(ErrorCode::kInvalidArgument,
-                                     "final PFL component end_offset must be 0 or > start_offset");
-            }
-        }
-        if (c.layout_type != LayoutType::kInline) {
-            if (c.stripe_count == 0 || c.stripe_size == 0) {
-                return Status::Error(ErrorCode::kInvalidArgument,
-                                     "striped PFL component requires stripe_count > 0 and stripe_size > 0");
+                                     "final PFL component end_offset must be 0 or aligned multiple of 64 MiB");
             }
         }
     }
@@ -93,19 +93,12 @@ Result<StripeLocation> PflLayoutEngine::Resolve(const PflPolicy& policy,
             loc.component_index = i;
             loc.layout_type = c.layout_type;
             loc.tier = c.preferred_tier;
+            loc.logical_chunk_idx = file_offset / kLogicalChunkSize;
 
             const std::uint64_t rel = file_offset - c.start_offset;
             const std::uint64_t comp_rem =
                 unbounded ? (std::numeric_limits<std::uint64_t>::max() - file_offset)
                           : (c.end_offset - file_offset);
-
-            if (c.layout_type == LayoutType::kInline) {
-                loc.stripe_index = 0;
-                loc.stripe_slot = 0;
-                loc.offset_in_stripe = rel;
-                loc.max_contiguous = comp_rem;
-                return loc;
-            }
 
             loc.stripe_index = rel / c.stripe_size;
             loc.stripe_slot = static_cast<std::uint32_t>(loc.stripe_index % c.stripe_count);

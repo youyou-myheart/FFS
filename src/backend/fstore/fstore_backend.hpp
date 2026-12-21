@@ -12,8 +12,14 @@ struct FStoreConfig {
     std::string hot_space;
     std::string pack_space;
     std::string cold_ec_space;
+    std::string meta_dir;                 // Optional dedicated WAL/metaspace device for MetaspaceQoS
     int connect_timeout_ms = 1000;
     int rpc_timeout_ms = 5000;
+    int hedge_after_ms = 5;               // Speculative hedged read delay for Frozen chunks
+    bool round_robin_reads = true;        // Distribute Frozen reads across all replicas
+    std::uint32_t group_sync_window_us = 0;
+    bool enable_native_ec_tier = true;    // Use FMaster-managed EC Space (SpaceSpec.ec)
+    bool enable_fha_mds_mode = false;     // Opt-in native FHA-SDK MDS engine (future M3/M4)
     bool enable_rdma_when_available = true;
     bool enable_cross_shard_txn_when_available = false;
 };

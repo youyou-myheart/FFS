@@ -30,6 +30,28 @@ inline std::string EncodeBe32Hex(std::uint32_t value) {
     return out;
 }
 
+// Encodes a 128-bit FStore unified Chunk ID (shard:20 | local_seq:44 | space:8 | index:56)
+// as 32 lowercase hex characters matching FStore chunkstore::ChunkId::str().
+inline std::string EncodeFStoreChunkId128(std::uint32_t shard_id,
+                                          std::uint64_t local_seq,
+                                          std::uint8_t space_id,
+                                          std::uint64_t index56) {
+    constexpr std::uint64_t kSeqMask = (1ULL << 44U) - 1ULL;
+    constexpr std::uint64_t kIdxMask = (1ULL << 56U) - 1ULL;
+    const std::uint64_t high = (static_cast<std::uint64_t>(shard_id & 0xFFFFFU) << 44U) | (local_seq & kSeqMask);
+    const std::uint64_t low = (static_cast<std::uint64_t>(space_id) << 56U) | (index56 & kIdxMask);
+    return EncodeBe64Hex(high) + EncodeBe64Hex(low);
+}
+
+inline bool IsValidFStoreChunkId128(std::string_view id) noexcept {
+    if (id.size() != kFStoreChunkIdHexLen) return false;
+    for (char c : id) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!ok) return false;
+    }
+    return true;
+}
+
 // Versioned deterministic FNV-1a + SplitMix64 finalizer (independent of std::hash).
 inline std::uint64_t StableHash64(std::string_view input) noexcept {
     std::uint64_t h = 14695981039346656037ULL;

@@ -17,7 +17,8 @@ FStoreMetaAdapter::FStoreMetaAdapter(FStoreConfig config) : config_(std::move(co
 FStoreMetaAdapter::~FStoreMetaAdapter() = default;
 
 std::uint64_t FStoreMetaAdapter::Capabilities() const noexcept {
-    return kCapSingleGroupCas | kCapCoordination;
+    std::uint64_t caps = kCapSingleGroupCas | kCapCoordination | kCapDynamicFhaSdk | kCapMetaspaceQos;
+    return caps;
 }
 
 Result<KvGetResponse> FStoreMetaAdapter::Get(std::string_view, std::string_view, bool) {
@@ -48,7 +49,11 @@ FStoreChunkAdapter::FStoreChunkAdapter(FStoreConfig config) : config_(std::move(
 FStoreChunkAdapter::~FStoreChunkAdapter() = default;
 
 std::uint64_t FStoreChunkAdapter::Capabilities() const noexcept {
-    return kCapFrozenFastRead;
+    std::uint64_t caps = kCapFrozenFastRead | kCapHedgedRead | kCapRoundRobinRead;
+    if (config_.enable_native_ec_tier && !config_.cold_ec_space.empty()) {
+        caps |= kCapErasureCoded;
+    }
+    return caps;
 }
 
 Result<std::vector<AllocatedChunk>> FStoreChunkAdapter::AllocateChunks(

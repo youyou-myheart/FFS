@@ -237,10 +237,9 @@ Result<std::vector<AllocatedChunk>> InMemoryChunkEngine::AllocateChunks(
     out.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
         const std::uint64_t idx = next_chunk_idx_++;
-        // Compose 30-char hex chunk id mirroring FStore's 120-bit [seq:48|space:8|idx:64].
-        std::string id = EncodeBe64Hex(seq_id).substr(4, 12) +
-                         EncodeBe32Hex(space_id).substr(6, 2) +
-                         EncodeBe64Hex(idx);
+        // Compose 32-char lowercase hex chunk id matching FStore's unified 128-bit
+        // layout: shard:20 | local_seq:44 | space:8 | index:56.
+        std::string id = EncodeFStoreChunkId128(1U, seq_id, static_cast<std::uint8_t>(space_id), idx);
         out.push_back(AllocatedChunk{
             .chunk_id = id,
             .blob_seq_id = seq_id,
@@ -253,6 +252,10 @@ Result<std::vector<AllocatedChunk>> InMemoryChunkEngine::AllocateChunks(
 }
 
 Status InMemoryChunkEngine::CreateChunk(const AllocatedChunk& chunk) {
+    if (!IsValidFStoreChunkId128(chunk.chunk_id)) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "chunk_id must be a 32-char lowercase hex 128-bit FStore ID");
+    }
     std::lock_guard<std::mutex> lock(mu_);
     auto it = chunks_.find(chunk.chunk_id);
     if (it != chunks_.end()) {

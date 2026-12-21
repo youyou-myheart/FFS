@@ -28,7 +28,7 @@ FFS/
 │   ├── data/              Lustre PFL 渐进条带路由引擎、Log-Structured Extent 区间解析引擎
 │   ├── meta/              无跨 Shard 事务的 POSIX 元数据状态机与目录/Inode 管理
 │   ├── cache/             (M2) L1 DRAM + L2 本地 NVMe Frozen 块缓存 + L3 P2P 缓存
-│   ├── client/            (M2) 核心 FFS Client Engine (libffs) 与单机守护进程 (ffsd)
+│   ├── client/            端到端 FileDataEngine（Inline 提升/64MiB 槽位切片/异步 8MiB 并行 I/O/Fail-Fast 切块/Detached 并行写）与 libffs 引擎
 │   ├── fuse/              (M1/M2) FUSE3 高性能异步挂载前端
 │   ├── usrbio/            (M2) 共享内存 RingBuffer 零拷贝通道
 │   ├── intercept/         (M2) LD_PRELOAD 透明加速库

@@ -71,7 +71,7 @@ message SuperblockPB {
   repeated SpaceBindingPB spaces = 5;
   PflPolicyPB default_pfl = 6;
   ConsistencyMode default_consistency = 7;
-  uint64 inline_max_bytes = 8;        // Default 65536 (64 KiB)
+  uint64 inline_max_bytes = 8;        // Default 4096 (4 KiB); whole-file promoted out once exceeded
   uint32 dir_split_threshold = 9;     // Default 32768 entries
   uint64 created_at_ns = 10;
   uint64 feature_flags = 11;
@@ -150,7 +150,7 @@ message ExtentPB {
   uint64 file_offset = 1;
   uint64 length = 2;
   uint64 commit_gen = 3;
-  string chunk_id = 4;                 // 30-char hex FStore 120-bit Chunk ID (empty when is_hole=true)
+  string chunk_id = 4;                 // 32-char lowercase hex FStore 128-bit Chunk ID (shard:20|seq:44|space:8|idx:56)
   uint64 chunk_offset = 5;
   uint64 blob_seq_id = 6;
   uint32 space_id = 7;

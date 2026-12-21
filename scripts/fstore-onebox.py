@@ -65,9 +65,18 @@ def main():
     for i in range(5):
         disk = root / f"disk-{i}"
         disk.mkdir()
+        meta_dir = root / f"meta-wal-{i}"
+        meta_dir.mkdir()
         servers.append(
             Process(
-                [BUILD / "chunk_server", disk, addresses[i], f"--server-id=s{i}", "--append-sync=none"],
+                [
+                    BUILD / "chunk_server",
+                    disk,
+                    addresses[i],
+                    f"--server-id=s{i}",
+                    f"--meta-dir={meta_dir}",
+                    "--append-sync=none",
+                ],
                 addresses[i],
                 root / f"server-{i}.log",
             )

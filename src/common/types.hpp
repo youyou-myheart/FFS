@@ -14,10 +14,11 @@ using SpaceId = std::uint32_t;
 
 inline constexpr Ino kRootIno = 1;
 inline constexpr std::uint64_t kLogicalChunkSize = 64ULL * 1024ULL * 1024ULL;
-inline constexpr std::uint64_t kDefaultInlineMaxBytes = 64ULL * 1024ULL;
+inline constexpr std::uint64_t kDefaultInlineMaxBytes = 4ULL * 1024ULL; // 4 KiB whole-file inline cap
 inline constexpr std::uint32_t kDefaultDirSplitThreshold = 32768U;
 inline constexpr std::uint32_t kTxBucketCount = 64U;
 inline constexpr std::uint32_t kGcBucketCount = 64U;
+inline constexpr std::size_t kFStoreChunkIdHexLen = 32U; // 128-bit FStore unified Chunk ID
 
 enum class FileType : std::uint8_t {
     kUnknown = 0,

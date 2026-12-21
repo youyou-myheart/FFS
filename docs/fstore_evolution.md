@@ -1,29 +1,31 @@
-# FFS ↔ FStore 底座契约与未来演进指南
+# FFS ↔ FStore 底座契约与演进指南（对齐 FStore 1816872+）
 
-FFS 假设底层 [FStore](https://github.com/youyou-myheart/FStore) 会持续演进，逐步引入 **RDMA、SPDK、纠删码（EC）与跨 Shard 事务**。本文档定义 FFS 与 FStore 之间的解耦契约，确保 FFS 今天即可在现有 FStore 上完整运行，并在底座演进时零架构重写地获得全部性能与成本红利。
-
----
-
-## 1. 能力探测机制（`BackendCapabilities`）
-
-`src/backend/interfaces.hpp` 定义了运行时能力位掩码，FFS 各模块依据能力位自动选择最优执行路径：
-
-| 能力标志 | 当前 FStore 状态 | FFS 当前路径 | FStore 支持后的自动升级路径 |
-| :--- | :---: | :--- | :--- |
-| `kRdmaZeroCopy` | 规划中 | `AlignedBufferPool` 零拷贝封装为 `butil::IOBuf` 走 TCP bRPC | `IBufferPool` 分配 RDMA Registered Memory (MR)，USRBIO 共享大页直接透传 NIC DMA 零拷贝 |
-| `kSpdkDirect` | 规划中 | FServer POSIX `pread/pwritev` + `--append-sync=none` + `SyncChunk` | 对齐 4 KiB `BufferHandle` 直通 FServer SPDK / `io_uring + O_DIRECT` 裸盘通道 |
-| `kMutableOverwrite` | 规划中 | Append-Only Chunk + Log-Structured Extent + 后台 Compaction | 密集随机写目录绑定 `TIER_MUTABLE_SPDK` Space，走原地 `WriteAt` 免 Compaction |
-| `kErasureCoded` | 规划中 | Hot/Cold 均使用多副本 Space | Tiering Worker 将冷 `Frozen` Chunk 异步转存至 FStore RS EC Space（如 8+2 / 16+4），降本 50%+ |
-| `kCrossShardTxn` | 规划中 | 跨目录 `rename`/`link` 走幂等 Intent 状态机（热路径单组） | 跨目录 `rename`/`link` 可通过配置切换为原生跨 Shard 原子事务；热路径仍保持单组避免额外 RTT |
+本文档定义 FFS 与最新 [FStore](https://github.com/youyou-myheart/FStore) 之间的解耦契约，并记录随 FStore 已落地特性（128-bit 统一 Chunk ID、原生 EC Space、动态 `fha-sdk`、MetaspaceQoS、Round-Robin Hedged Read、后台双代 Checkpoint）以及未来演进（RDMA、SPDK、跨 Shard 事务）的承接策略。
 
 ---
 
-## 2. 建议 FStore 侧演进的接口协作点
+## 1. 能力探测矩阵（`BackendCapabilities`）
 
-为了与 FFS 形成最佳协同，建议 FStore 按如下顺序迭代底座接口：
+`src/backend/interfaces.hpp` 定义了运行时能力位掩码，FFS 依据能力位自动选择最优路径：
 
-1. **元数据容量突破（P0）**：FMeta 当前 `KvFsm` 为单线程 64 桶纯内存有序 map，适合百万级对象；面向百亿级文件 HPC 命名空间时，建议演进为可落盘引擎（如 RocksDB/Pebble + 增量 Checkpoint），并解除全局 256 Shard 上限或支持多 Pool 联邦。
-2. **数据面零拷贝与 RDMA/SPDK（P0）**：FServer 已有“固定 Chunk OS Owner 线程”架构，非常契合 Thread-per-Core + `io_uring`/SPDK 改造；SDK `read_async`/`append_async` 建议增加接受外部注册内存描述（`ptr + len + mr_lkey`）的重载，与 FFS `BufferHandle` 直接对接。
-3. **写放大消除与 EC（P1）**：多副本写由客户端全副本直写演进为 **CRAQ 链式复制**（客户端只发 1 份数据，释放 GPU 节点 3× 写带宽）；增加针对不可变 `Frozen` Chunk 的 EC Space 支持。
-4. **元数据批处理增强（P1）**：增加 `BatchGetKV`（同 Shard 一次 RPC 查询多个 Inode），将 `ls -l` / `stat` 批处理延迟再降一个数量级；SDK 内置 FMaster Leader 自动发现。
-5. **跨 Shard 事务（P2）**：作为可选原子加速通道用于跨目录 `rename` 与强一致目录配额，但 FFS 始终保留无跨 Shard 事务模式作为最低延迟默认路径。
+| 能力标志 | 最新 FStore 状态 | FFS 当前对接与演进策略 |
+| :--- | :---: | :--- |
+| **128-bit 统一 Chunk ID** | **已落地** (`50a9720`) | 全面升级为 32 位小写 hex（`shard:20 \| local_seq:44 \| space:8 \| index:56`），全局 Shard 上限提升至 **1,048,575**。 |
+| `kCapHedgedRead` + `kCapRoundRobinRead` | **已落地** (`0fd0091`, `d545dee`) | 透传 `ClientOptions::hedge_after_ms` 与轮询副本读均衡，释放 3 副本 3× 读带宽并消除慢盘尾延迟。 |
+| `kCapMetaspaceQos` | **已落地** (`b927a76`) | 生产部署配合 `--meta-dir` 独立 WAL 设备或同盘 Express Lane 保护 FHA 共识租约不抖动。 |
+| `kCapErasureCoded` | **已落地** (`1816872` + EC Recovery/Sub-block CRC) | 冷数据与归档 Checkpoint 直接使用 FMaster 托管原生 EC Space（`SpaceSpec.ec`），含 PG 路由缓存、64 KiB 子块 CRC 静默坏块检测与 FMaster RS 自动故障恢复。 |
+| `kCapDynamicFhaSdk` | **已落地** (`1816872`) | 已具备 FMaster 拓扑订阅、在线换员、无上限流式快照与 `WorkerPool` 多组共享线程；支撑 FFS 元数据层从 **M1 FMeta 通用 KV** 平滑演进至 **M3/M4 原生 FHA-MDS 专用目录树状态机**。 |
+| `kCapRdmaZeroCopy` | 规划中 | `IBufferPool` / `BufferHandle` 已预留 `rdma_lkey` / `dma_addr`，未来 USRBIO 共享大页直接注册为 RDMA MR 实现端到端零拷贝。 |
+| `kCapSpdkDirect` / `kCapMutableOverwrite` | 规划中 | 对齐 4 KiB `BufferHandle` 直通 SPDK 裸盘；密集随机写目录可选绑定可覆写 Space 免 Compaction。 |
+| `kCapCrossShardTxn` | 规划中 | 仅用于跨目录 `rename` 等低频路径的可选原子加速；99% 热路径始终坚持单组设计避免 2PC RTT。 |
+
+---
+
+## 2. 元数据双阶段架构演进：FMeta KV → 原生 FHA-MDS
+
+| 维度 | 阶段一（当前 M1/M2）：基于 FMeta 通用 KV | 阶段二（M3/M4 极致 HPC）：基于动态 `fha-sdk` 的原生 FFS-MDS |
+| :--- | :--- | :--- |
+| **部署运维** | 零额外有状态服务，复用 FMeta Pool | 无盘 MDS 节点运行在 `WorkerPool` 上，共享 FStore 5 副本共识与流式快照 |
+| **复合 POSIX 延迟** | 客户端多跳 CAS（`create` 2–3 RTT、跨目录 `rename` Intent） | 服务端状态机原生 1-RTT 原子完成 `create`/`readdirplus`/Caps 授权/字节锁 |
+| **目录与文件扩展** | 动态目录分片 + 1-RTT `dir_shard_cache_` + `CommitExtentDetached` 无 CAS 竞争 | 依托 20-bit（100 万级）Shard ID 自由水平分裂子树，无通用 KV 编解码胶水开销 |
+| **代码解耦** | 全部实现在 `IMetaStore` 契约之后，上层 `FileDataEngine` / FUSE / USRBIO 零改动 | 实现为新的 `FhaMdsMetaEngine`，通过配置 `enable_fha_mds_mode` 平滑切换 |

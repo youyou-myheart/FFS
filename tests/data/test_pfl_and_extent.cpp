@@ -7,27 +7,34 @@ namespace {
 void TestDefaultPflResolution() {
     const auto policy = ffsys::data::PflLayoutEngine::DefaultHpcPolicy();
     unit::check(ffsys::data::PflLayoutEngine::Validate(policy).ok(), "default PFL must be valid");
+    unit::check(ffsys::data::PflLayoutEngine::ShouldUseWholeFileInline(4096), "4KiB qualifies for inline");
+    unit::check(!ffsys::data::PflLayoutEngine::ShouldUseWholeFileInline(4097), ">4KiB promotes out of inline");
 
-    // Inline tier: [0, 64 KiB)
+    // Slot 0: [0, 64 MiB), 1-way prealloc lane
     auto r0 = ffsys::data::PflLayoutEngine::Resolve(policy, 1024);
-    unit::check(r0.ok() && r0.value().layout_type == ffsys::LayoutType::kInline, "offset 1K should be inline");
+    unit::check(r0.ok() && r0.value().layout_type == ffsys::LayoutType::kStriped, "non-inline uses 64MiB slots");
+    unit::check(r0.value().logical_chunk_idx == 0 && r0.value().stripe_slot == 0, "slot 0");
 
-    // Small striped tier: [64 KiB, 4 MiB)
-    auto r1 = ffsys::data::PflLayoutEngine::Resolve(policy, 128ULL * 1024ULL);
-    unit::check(r1.ok() && r1.value().layout_type == ffsys::LayoutType::kStriped, "offset 128K should be striped");
-    unit::check(r1.value().stripe_slot == 0, "1-stripe tier slot must be 0");
+    // Tier 1: [64 MiB, 512 MiB), 8-way parallel prealloc on 64 MiB slots
+    auto r1 = ffsys::data::PflLayoutEngine::Resolve(policy, 64ULL * 1024ULL * 1024ULL * 2 + 4096);
+    unit::check(r1.ok() && r1.value().logical_chunk_idx == 2 && r1.value().stripe_slot == 1,
+                "slot 2 maps to 8-way lane 1");
 
-    // Wide HPC tier: [512 MiB, +inf), 64 stripes x 64 MiB
+    // Wide HPC tier: [512 MiB, +inf), 64-way parallel striping on 64 MiB slots
     const std::uint64_t off_large = 512ULL * 1024ULL * 1024ULL + 64ULL * 1024ULL * 1024ULL * 3 + 4096;
     auto r2 = ffsys::data::PflLayoutEngine::Resolve(policy, off_large);
-    unit::check(r2.ok() && r2.value().stripe_slot == 3, "stripe slot should wrap cleanly");
+    unit::check(r2.ok() && r2.value().logical_chunk_idx == 11 && r2.value().stripe_slot == 3,
+                "slot 11 maps to 64-way lane 3");
     unit::check(r2.value().offset_in_stripe == 4096, "offset in stripe mismatch");
 
-    // Cross-boundary range split across [0, 64KiB) and [64KiB, 4MiB)
-    auto spans = ffsys::data::PflLayoutEngine::SplitRange(policy, 32ULL * 1024ULL, 96ULL * 1024ULL);
-    unit::check(spans.ok() && spans.value().size() == 2, "cross-component range should split into 2 spans");
-    unit::check(spans.value()[0].length == 32ULL * 1024ULL, "first span length");
-    unit::check(spans.value()[1].length == 64ULL * 1024ULL, "second span length");
+    // Cross-slot range split across [60 MiB, 68 MiB) must break cleanly at 64 MiB boundary
+    auto spans = ffsys::data::PflLayoutEngine::SplitRange(
+        policy, 60ULL * 1024ULL * 1024ULL, 8ULL * 1024ULL * 1024ULL);
+    unit::check(spans.ok() && spans.value().size() == 2, "cross-64MiB range splits into 2 spans");
+    unit::check(spans.value()[0].length == 4ULL * 1024ULL * 1024ULL && spans.value()[0].location.logical_chunk_idx == 0,
+                "first span ends at 64 MiB");
+    unit::check(spans.value()[1].length == 4ULL * 1024ULL * 1024ULL && spans.value()[1].location.logical_chunk_idx == 1,
+                "second span starts at slot 1");
 }
 
 void TestExtentOverlapAndHoles() {

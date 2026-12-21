@@ -10,6 +10,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace ffsys::meta {
@@ -61,14 +62,28 @@ public:
     Result<std::string> GetInline(Ino ino);
 
     // Extent commits (automatically split across fixed 64 MiB logical chunk slots),
-    // lossless range queries, logical truncation with zero-shadowing, and hole punching.
+    // batch commits, lock-free N-to-1 detached slot commits, lossless range queries,
+    // whole-file inline promotion, logical truncation with zero-shadowing, and hole punching.
     Result<Gen> CommitExtent(Ino ino, Extent extent, std::uint64_t new_file_size);
+    Result<Gen> CommitExtentsBatch(Ino ino, std::vector<Extent> extents, std::uint64_t min_file_size);
+    // N-to-1 parallel checkpoint fast path: writes ext/<slot>/<caller_commit_gen>
+    // without contending on ino:<ino>/attr CAS; caller advances size once at Barrier.
+    Status CommitExtentDetached(Ino ino, Extent extent, Gen caller_commit_gen);
+    Status AdvanceFileSize(Ino ino, std::uint64_t min_file_size);
+    // Atomically promotes an inline file out to Chunk storage, deleting ino:<ino>/inline.
+    Result<Gen> PromoteInlineToExtent(Ino ino, Extent extent, std::uint64_t new_file_size);
+
     Result<std::vector<Extent>> ListExtents(Ino ino);
     Result<std::vector<Extent>> ListExtentsInRange(Ino ino,
                                                    std::uint64_t offset,
                                                    std::uint64_t length);
     Status Truncate(Ino ino, std::uint64_t new_size);
     Status PunchHole(Ino ino, std::uint64_t offset, std::uint64_t length);
+
+    // Directory shard metadata cache metrics (1-RTT Lookup optimization).
+    std::uint64_t DirCacheHits() const noexcept { return dir_cache_hits_.load(std::memory_order_relaxed); }
+    std::uint64_t DirCacheMisses() const noexcept { return dir_cache_misses_.load(std::memory_order_relaxed); }
+    void InvalidateDirCache(Ino dir_ino);
 
     // Inspection helpers for GC worker & verification tests.
     Result<std::vector<std::uint64_t>> ListPendingBlobGcs();
@@ -124,10 +139,19 @@ private:
     std::atomic<std::uint64_t> req_seq_{1};
     RenameFaultPoint rename_fault_point_ = RenameFaultPoint::kNone;
 
+    Result<std::uint32_t> ResolveDirShardCount(Ino dir_ino);
+    void CacheDirShardCount(Ino dir_ino, std::uint32_t shard_count);
+
     // Client-local batched Inode ID range allocator (4096 IDs per superblock CAS).
     std::mutex ino_mu_;
     Ino ino_next_ = 0;
     Ino ino_limit_ = 0;
+
+    // Client-local directory shard count cache (eliminates redundant GetAttr on hot Lookup/Create).
+    std::mutex dir_cache_mu_;
+    std::unordered_map<Ino, std::uint32_t> dir_shard_cache_;
+    std::atomic<std::uint64_t> dir_cache_hits_{0};
+    std::atomic<std::uint64_t> dir_cache_misses_{0};
 };
 
 }  // namespace ffsys::meta

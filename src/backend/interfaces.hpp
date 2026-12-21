@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/async.hpp"
 #include "common/buffer_pool.hpp"
 #include "common/status.hpp"
 #include "common/types.hpp"
@@ -12,18 +13,22 @@
 
 namespace ffsys::backend {
 
-// Runtime capability flags allowing FFS to seamlessly adopt future FStore features
-// (RDMA, SPDK, EC, Cross-Shard Transactions) without changing upper-layer logic.
+// Runtime capability flags aligning FFS with current FStore (1816872+) and future
+// RDMA / SPDK / Cross-Shard Txn capabilities without changing upper-layer logic.
 enum CapabilityBits : std::uint64_t {
     kCapNone = 0,
-    kCapSingleGroupCas = 1ULL << 0,      // Current FStore ConditionalWriteKV
-    kCapCoordination = 1ULL << 1,        // Current FStore Lease / Watch / NotifyBarrier
-    kCapFrozenFastRead = 1ULL << 2,      // Current FStore single-replica Frozen read
-    kCapRdmaZeroCopy = 1ULL << 3,        // Future FStore RDMA registered buffer transport
-    kCapSpdkDirect = 1ULL << 4,          // Future FStore SPDK / io_uring O_DIRECT engine
-    kCapMutableOverwrite = 1ULL << 5,    // Future FStore in-place WriteAt Space
-    kCapErasureCoded = 1ULL << 6,        // Future FStore RS EC Space
-    kCapCrossShardTxn = 1ULL << 7,       // Future FStore cross-shard transactions (opt-in)
+    kCapSingleGroupCas = 1ULL << 0,      // FStore ConditionalWriteKV
+    kCapCoordination = 1ULL << 1,        // FStore Lease / Watch / NotifyBarrier
+    kCapFrozenFastRead = 1ULL << 2,      // FStore single-replica Frozen read
+    kCapHedgedRead = 1ULL << 3,          // FStore ClientOptions::hedge_after_ms
+    kCapRoundRobinRead = 1ULL << 4,      // FStore round-robin replica read balancing
+    kCapErasureCoded = 1ULL << 5,        // FStore native FMaster EC Space (SpaceSpec.ec)
+    kCapDynamicFhaSdk = 1ULL << 6,       // FStore dynamic fha-sdk (topology, membership, streaming, WorkerPool)
+    kCapMetaspaceQos = 1ULL << 7,        // FStore MetaspaceQoS Express Lane isolation
+    kCapRdmaZeroCopy = 1ULL << 8,        // Future FStore RDMA registered buffer transport
+    kCapSpdkDirect = 1ULL << 9,          // Future FStore SPDK / io_uring O_DIRECT engine
+    kCapMutableOverwrite = 1ULL << 10,   // Future FStore in-place WriteAt Space
+    kCapCrossShardTxn = 1ULL << 11,      // Future FStore cross-shard transactions (opt-in)
 };
 
 struct LeaseGuard {
@@ -120,6 +125,20 @@ public:
                                          std::string_view request_id) = 0;
 
     virtual Status RevokeLease(std::string_view route_key, const LeaseGuard& guard) = 0;
+
+    // Async primary entry points aligning with FStore's C++20 async SDK.
+    virtual AsyncTask<Result<KvGetResponse>> GetAsync(std::string route_key,
+                                                      std::string key,
+                                                      bool allow_stale = false) {
+        return AsyncTask<Result<KvGetResponse>>::Ready(Get(route_key, key, allow_stale));
+    }
+    virtual AsyncTask<Result<KvScanResponse>> ScanAsync(KvScanRequest req) {
+        return AsyncTask<Result<KvScanResponse>>::Ready(Scan(req));
+    }
+    virtual AsyncTask<Result<ConditionalWriteResponse>> ConditionalWriteAsync(
+        ConditionalWriteRequest req) {
+        return AsyncTask<Result<ConditionalWriteResponse>>::Ready(ConditionalWrite(req));
+    }
 };
 
 struct AllocatedChunk {
@@ -179,6 +198,41 @@ public:
                                               IBufferPool& pool) = 0;
 
     virtual Status DeleteBlob(std::uint64_t blob_seq_id) = 0;
+
+    // Async primary entry points enabling concurrent striped chunk pipelines & USRBIO.
+    virtual AsyncTask<Result<std::vector<AllocatedChunk>>> AllocateChunksAsync(
+        SpaceTier tier,
+        std::string blob_name,
+        std::uint32_t count,
+        std::string request_id) {
+        return AsyncTask<Result<std::vector<AllocatedChunk>>>::Ready(
+            AllocateChunks(tier, blob_name, count, request_id));
+    }
+    virtual AsyncTask<Status> CreateChunkAsync(AllocatedChunk chunk) {
+        return AsyncTask<Status>::Ready(CreateChunk(chunk));
+    }
+    virtual AsyncTask<Result<std::uint64_t>> AppendAsync(std::string chunk_id,
+                                                         std::uint64_t offset,
+                                                         BufferHandle data,
+                                                         std::uint32_t wait_timeout_ms = 1000) {
+        return AsyncTask<Result<std::uint64_t>>::Ready(
+            Append(chunk_id, offset, data, wait_timeout_ms));
+    }
+    virtual AsyncTask<Result<std::uint64_t>> SyncChunkAsync(
+        std::string chunk_id,
+        std::optional<std::uint64_t> expected_length = std::nullopt) {
+        return AsyncTask<Result<std::uint64_t>>::Ready(SyncChunk(chunk_id, expected_length));
+    }
+    virtual AsyncTask<Result<std::uint64_t>> FreezeChunkAsync(std::string chunk_id,
+                                                              std::uint64_t expected_length) {
+        return AsyncTask<Result<std::uint64_t>>::Ready(FreezeChunk(chunk_id, expected_length));
+    }
+    virtual AsyncTask<Result<ChunkReadResult>> ReadChunkAsync(std::string chunk_id,
+                                                              std::uint64_t offset,
+                                                              std::size_t length,
+                                                              IBufferPool& pool) {
+        return AsyncTask<Result<ChunkReadResult>>::Ready(ReadChunk(chunk_id, offset, length, pool));
+    }
 };
 
 }  // namespace ffsys::backend

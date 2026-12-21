@@ -28,6 +28,13 @@ void TestRouteKeysAndDirBucketing() {
     const std::uint32_t b1 = ffsys::DirBucketFor("sample_0001.tar", 64);
     const std::uint32_t b2 = ffsys::DirBucketFor("sample_0001.tar", 64);
     unit::check(b1 == b2 && b1 < 64, "dir bucket must be deterministic and bounded");
+
+    // Verify 128-bit (32 lowercase hex) unified FStore Chunk ID encoding & validation.
+    const std::string cid128 = ffsys::EncodeFStoreChunkId128(1024U, 99ULL, 1U, 123456ULL);
+    unit::check(cid128.size() == 32 && ffsys::IsValidFStoreChunkId128(cid128),
+                "128-bit FStore chunk ID must be 32 lowercase hex chars");
+    unit::check(!ffsys::IsValidFStoreChunkId128("0123456789abcdef0123456789abcd"),
+                "legacy 30-char 120-bit chunk ID must be rejected");
 }
 
 void TestAlignedBufferPoolAndSlice() {

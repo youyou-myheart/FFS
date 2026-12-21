@@ -451,6 +451,7 @@ Status MetaEngine::DestroyFrozenDirectory(Ino dir_ino) {
         .key = MetaKeys::OrphanMark(),
     });
     (void)store_.ConditionalWrite(del_ino);
+    InvalidateDirCache(dir_ino);
     return Status::Ok();
 }
 
@@ -666,17 +667,43 @@ Result<InodeAttr> MetaEngine::GetAttr(Ino ino) {
     return attr;
 }
 
+void MetaEngine::CacheDirShardCount(Ino dir_ino, std::uint32_t shard_count) {
+    std::lock_guard<std::mutex> lock(dir_cache_mu_);
+    dir_shard_cache_[dir_ino] = std::max<std::uint32_t>(1U, shard_count);
+}
+
+void MetaEngine::InvalidateDirCache(Ino dir_ino) {
+    std::lock_guard<std::mutex> lock(dir_cache_mu_);
+    dir_shard_cache_.erase(dir_ino);
+}
+
+Result<std::uint32_t> MetaEngine::ResolveDirShardCount(Ino dir_ino) {
+    {
+        std::lock_guard<std::mutex> lock(dir_cache_mu_);
+        if (auto it = dir_shard_cache_.find(dir_ino); it != dir_shard_cache_.end()) {
+            dir_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+            return it->second;
+        }
+    }
+    dir_cache_misses_.fetch_add(1, std::memory_order_relaxed);
+    auto attr = GetAttr(dir_ino);
+    if (!attr) return attr.status();
+    if (attr.value().type != FileType::kDirectory) {
+        return Status::Error(ErrorCode::kNotDirectory, "parent is not a directory");
+    }
+    const std::uint32_t count = std::max<std::uint32_t>(1U, attr.value().dir_shard_count);
+    CacheDirShardCount(dir_ino, count);
+    return count;
+}
+
 Result<Dentry> MetaEngine::Lookup(Ino parent_ino, std::string_view name) {
     if (!ValidName(name)) {
         return Status::Error(ErrorCode::kInvalidArgument, "invalid entry name");
     }
-    auto parent = GetAttr(parent_ino);
-    if (!parent) return parent.status();
-    if (parent.value().type != FileType::kDirectory) {
-        return Status::Error(ErrorCode::kNotDirectory, "parent is not a directory");
-    }
+    auto shard_count = ResolveDirShardCount(parent_ino);
+    if (!shard_count) return shard_count.status();
 
-    const std::uint32_t bucket = DirBucketFor(name, parent.value().dir_shard_count);
+    const std::uint32_t bucket = DirBucketFor(name, shard_count.value());
     auto res = store_.Get(RouteKeys::Dir(parent_ino, bucket), MetaKeys::Dentry(name));
     if (!res) return res.status();
     if (!res.value().value.has_value()) {
@@ -734,13 +761,10 @@ Status MetaEngine::CreateInodeAndDentry(Ino parent_ino,
     if (!ValidName(name)) {
         return Status::Error(ErrorCode::kInvalidArgument, "invalid entry name");
     }
-    auto parent = GetAttr(parent_ino);
-    if (!parent) return parent.status();
-    if (parent.value().type != FileType::kDirectory) {
-        return Status::Error(ErrorCode::kNotDirectory, "parent is not a directory");
-    }
+    auto shard_count = ResolveDirShardCount(parent_ino);
+    if (!shard_count) return shard_count.status();
 
-    const std::uint32_t bucket = DirBucketFor(name, parent.value().dir_shard_count);
+    const std::uint32_t bucket = DirBucketFor(name, shard_count.value());
     auto parent_meta_res = GetDirBucketMeta(parent_ino, bucket);
     if (!parent_meta_res) return parent_meta_res.status();
     const auto [parent_meta, parent_meta_raw] = parent_meta_res.value();
@@ -1874,11 +1898,28 @@ Result<std::string> MetaEngine::GetInline(Ino ino) {
 }
 
 Result<Gen> MetaEngine::CommitExtent(Ino ino, Extent extent, std::uint64_t new_file_size) {
-    if (extent.length == 0) {
-        return Status::Error(ErrorCode::kInvalidArgument, "extent length must be > 0");
+    return CommitExtentsBatch(ino, {std::move(extent)}, new_file_size);
+}
+
+Result<Gen> MetaEngine::CommitExtentsBatch(Ino ino,
+                                           std::vector<Extent> extents,
+                                           std::uint64_t min_file_size) {
+    if (extents.empty()) {
+        return Status::Error(ErrorCode::kInvalidArgument, "extents batch cannot be empty");
     }
-    // Enforce invariant: extents NEVER cross a fixed 64 MiB logical chunk boundary.
-    auto pieces = data::ExtentMap::SplitToLogicalSlots(extent, kLogicalChunkSize);
+    std::vector<Extent> pieces;
+    pieces.reserve(extents.size());
+    for (const auto& ext : extents) {
+        if (ext.length == 0) {
+            return Status::Error(ErrorCode::kInvalidArgument, "extent length must be > 0");
+        }
+        auto split = data::ExtentMap::SplitToLogicalSlots(ext, kLogicalChunkSize);
+        pieces.insert(pieces.end(), std::make_move_iterator(split.begin()),
+                      std::make_move_iterator(split.end()));
+    }
+    if (pieces.size() > 4000U) {
+        return Status::Error(ErrorCode::kInvalidArgument, "extent batch exceeds single-RPC mutation limit");
+    }
 
     for (int attempt = 0; attempt < 8; ++attempt) {
         auto raw = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::InodeAttr());
@@ -1893,15 +1934,15 @@ Result<Gen> MetaEngine::CommitExtent(Ino ino, Extent extent, std::uint64_t new_f
         const Gen base_gen = attr.next_extent_gen;
         attr.next_extent_gen += pieces.size();
         attr.layout_type = LayoutType::kExtentTree;
-        if (new_file_size > attr.size) {
-            attr.size = new_file_size;
+        if (min_file_size > attr.size) {
+            attr.size = min_file_size;
         }
         attr.mtime_ns = NowNs();
         attr.ctime_ns = attr.mtime_ns;
 
         backend::ConditionalWriteRequest req;
         req.route_key = RouteKeys::InoGroup(ino);
-        req.request_id = NextRequestId("commit-ext");
+        req.request_id = NextRequestId("commit-ext-batch");
         req.compares.push_back(backend::KvCompare{
             .key = MetaKeys::InodeAttr(),
             .expected_value = *raw.value().value,
@@ -1927,7 +1968,136 @@ Result<Gen> MetaEngine::CommitExtent(Ino ino, Extent extent, std::uint64_t new_f
             return base_gen;
         }
     }
-    return Status::Error(ErrorCode::kConflict, "contention committing extent");
+    return Status::Error(ErrorCode::kConflict, "contention committing extent batch");
+}
+
+Status MetaEngine::CommitExtentDetached(Ino ino, Extent extent, Gen caller_commit_gen) {
+    if (extent.length == 0 || caller_commit_gen == 0) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "extent length and caller_commit_gen must be > 0");
+    }
+    auto pieces = data::ExtentMap::SplitToLogicalSlots(extent, kLogicalChunkSize);
+    backend::ConditionalWriteRequest req;
+    req.route_key = RouteKeys::InoGroup(ino);
+    req.request_id = NextRequestId("commit-ext-detached");
+    // Only asserts inode exists (no CAS on InodeAttr value!), eliminating N-to-1
+    // checkpoint CAS contention across hundreds of parallel GPU ranks.
+    req.compares.push_back(backend::KvCompare{
+        .key = MetaKeys::InodeAttr(),
+        .expected_exists = true,
+    });
+    for (std::size_t i = 0; i < pieces.size(); ++i) {
+        Extent piece = pieces[i];
+        piece.commit_gen = caller_commit_gen + i;
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::Extent(piece.logical_chunk_idx, piece.commit_gen),
+            .value = EncodeExtent(piece),
+        });
+    }
+    auto wr = store_.ConditionalWrite(req);
+    if (!wr) return wr.status();
+    if (!wr.value().matched) {
+        return Status::Error(ErrorCode::kNotFound, "inode missing during detached extent commit");
+    }
+    return Status::Ok();
+}
+
+Status MetaEngine::AdvanceFileSize(Ino ino, std::uint64_t min_file_size) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::InodeAttr());
+        if (!raw) return raw.status();
+        if (!raw.value().value.has_value()) {
+            return Status::Error(ErrorCode::kNotFound, "inode not found");
+        }
+        InodeAttr attr;
+        if (!DecodeInodeAttr(*raw.value().value, attr)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
+        }
+        if (attr.size >= min_file_size && attr.layout_type == LayoutType::kExtentTree) {
+            return Status::Ok();
+        }
+        if (min_file_size > attr.size) {
+            attr.size = min_file_size;
+        }
+        attr.layout_type = LayoutType::kExtentTree;
+        attr.mtime_ns = NowNs();
+        attr.ctime_ns = attr.mtime_ns;
+
+        backend::ConditionalWriteRequest req;
+        req.route_key = RouteKeys::InoGroup(ino);
+        req.request_id = NextRequestId("advance-size");
+        req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::InodeAttr(),
+            .expected_value = *raw.value().value,
+        });
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::InodeAttr(),
+            .value = EncodeInodeAttr(attr),
+        });
+        auto wr = store_.ConditionalWrite(req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) return Status::Ok();
+    }
+    return Status::Error(ErrorCode::kConflict, "contention advancing file size");
+}
+
+Result<Gen> MetaEngine::PromoteInlineToExtent(Ino ino, Extent extent, std::uint64_t new_file_size) {
+    if (extent.length == 0) {
+        return Status::Error(ErrorCode::kInvalidArgument, "promoted extent length must be > 0");
+    }
+    auto pieces = data::ExtentMap::SplitToLogicalSlots(extent, kLogicalChunkSize);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::InodeAttr());
+        if (!raw) return raw.status();
+        if (!raw.value().value.has_value()) {
+            return Status::Error(ErrorCode::kNotFound, "inode not found");
+        }
+        InodeAttr attr;
+        if (!DecodeInodeAttr(*raw.value().value, attr)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
+        }
+        const Gen base_gen = attr.next_extent_gen;
+        attr.next_extent_gen += pieces.size();
+        attr.layout_type = LayoutType::kExtentTree;
+        attr.size = std::max(attr.size, new_file_size);
+        attr.mtime_ns = NowNs();
+        attr.ctime_ns = attr.mtime_ns;
+
+        backend::ConditionalWriteRequest req;
+        req.route_key = RouteKeys::InoGroup(ino);
+        req.request_id = NextRequestId("promote-inline");
+        req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::InodeAttr(),
+            .expected_value = *raw.value().value,
+        });
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::InodeAttr(),
+            .value = EncodeInodeAttr(attr),
+        });
+        // Atomically delete inline payload so a file is NEVER mixed inline + chunk.
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kDelete,
+            .key = MetaKeys::InlineData(),
+        });
+        for (std::size_t i = 0; i < pieces.size(); ++i) {
+            Extent piece = pieces[i];
+            piece.commit_gen = base_gen + i;
+            req.mutations.push_back(backend::KvMutation{
+                .op = backend::KvMutation::Op::kPut,
+                .key = MetaKeys::Extent(piece.logical_chunk_idx, piece.commit_gen),
+                .value = EncodeExtent(piece),
+            });
+        }
+        auto wr = store_.ConditionalWrite(req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) {
+            return base_gen;
+        }
+    }
+    return Status::Error(ErrorCode::kConflict, "contention promoting inline file");
 }
 
 Result<std::vector<Extent>> MetaEngine::ListExtents(Ino ino) {

@@ -13,7 +13,7 @@
 FStore 提供了云原生分布式存储内核底座：
 - **FMaster**：集群拓扑、全局 1,000 万逻辑 PG 映射、多盘 Volume 隔离、故障探测、PG 修复与 FMeta Shard 调度。
 - **FMeta**：基于 5 副本 FHA 的高可用分片元数据层，同时提供 Blob/Chunk 目录、同 `route_key` 有序 KV + `ConditionalWriteKV` 条件批写，以及 `Lease / Watch / NotifyBarrier` 分布式协调原语。
-- **FServer**：120 位全局寻址 Chunk 存储、固定 Chunk OS Owner 线程、乱序窗口聚合追加、`--append-sync=always|none` + 显式 `SyncChunk`、不可变 `Frozen/Sealed` 首副本直读优化与永久删除防复活墓碑。
+- **FServer**：128 位全局寻址 Chunk 存储（`shard:20 | local_seq:44 | space:8 | index:56`）、固定 Chunk OS Owner 线程、乱序窗口聚合追加、`--append-sync=always|none` + `group_sync_window_us` + 显式 `SyncChunk`、`--meta-dir` 元数据/数据盘物理隔离（MetaspaceQoS）、不可变 `Frozen/Sealed` 首副本/RR 对冲读（Hedged Read）优化、原生 EC Space 与永久删除防复活墓碑。
 
 FFS 作为独立上层仓库，专注实现 **完整 POSIX 语义 + HPC 并行数据/元数据加速 + 极简用户接入与运维**：
 - **FStore 负责**：高可靠分布式 Chunk 存储、强一致分片 KV 与协调原语，以及未来的 **RDMA 传输、SPDK 裸盘引擎、EC 纠删码、跨 Shard 事务**。
@@ -108,18 +108,18 @@ flowchart TD
 
 ---
 
-## 4. 数据面架构：PFL 渐进条带、随机写与冷热分级
+## 4. 数据面架构：两态 64 MiB 逻辑槽模型、随机写与冷热分级
 
-### 4.1 渐进式文件条带布局（Progressive File Layout, PFL）
+### 4.1 统一两态模型（消除混合存储与跨界漏扫）
 
-参考 Lustre PFL，默认按偏移区间自动切换布局（实现于 `src/data/pfl_layout.hpp`），目录级可自定义并自动继承：
+依托 FStore 全局 1,000 万 PG 自动打散能力，FFS 收敛为简洁、无模型割裂的**两态存储模型**（实现于 `src/data/pfl_layout.hpp`、`src/data/extent_map.hpp` 与 `src/client/file_data_engine.hpp`）：
 
-| 偏移区间 | 布局模式 | 默认条带参数 | 性能收益 |
-| :--- | :--- | :--- | :--- |
-| `[0, 64 KiB)` | **Inline KV** | 无 Chunk，直存 `ino:<ino>/inline` | 1 RTT 读完小文件，零 Chunk 碎片 |
-| `[64 KiB, 4 MiB)` | **单 Chunk / Pack** | `stripe_count=1`, `stripe_size=4 MiB` | 中小文件极低寻址开销 |
-| `[4 MiB, 512 MiB)` | **中度条带** | `stripe_count=4`, `stripe_size=16 MiB` | 单文件并发聚合多盘带宽 |
-| `[512 MiB, ∞)` | **大规模并行条带** | `stripe_count=64`, `stripe_size=64 MiB` | TB 级 Checkpoint/仿真大文件打满全集群 NVMe |
+| 状态 | 触发条件 | 物理布局与演进策略 |
+| :--- | :--- | :--- |
+| **State 1：整文件 Inline** | `file_size <= 4 KiB`（可配） | 整文件存入 `ino:<ino>/inline`，1 RTT 读完；**一旦写入超过 4 KiB，原子 Promote 整文件迁出到 Chunk 并删除 `inline` key，永不混合存储**。 |
+| **State 2：固定 64 MiB 逻辑槽** | `file_size > 4 KiB` | 全文件统一按 `kLogicalChunkSize = 64 MiB` 划分逻辑槽，Extent 严禁跨槽；PFL 仅按偏移阶梯控制预分配并发度（`[0, 64M)` 1-way、`[64M, 512M)` 8-way、`[512M, ∞)` 64-way）与目标 Tier（Hot Replica / Native EC Space）。 |
+
+- **N-to-1 千卡并行写零 CAS 热点**：单写者走 `CommitExtentsBatch` 批量提交；千卡共享文件 Checkpoint 走 `CommitExtentDetached`（各 Rank 直接向各自 64 MiB 槽写入 Extent，零 `attr` CAS 争用），Barrier 处调用一次 `FlushBarrier` (`AdvanceFileSize`) 推进文件大小。
 
 ### 4.2 顺序写 / 并行写热路径与随机写支持
 

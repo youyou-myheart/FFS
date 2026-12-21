@@ -28,5 +28,11 @@ target_link_libraries(test_fault_injection PRIVATE ffs_meta ffs_backend ffs_data
 add_test(NAME test_fault_injection COMMAND test_fault_injection)
 set_tests_properties(test_fault_injection PROPERTIES LABELS "integration")
 
+add_executable(test_file_data_engine integration/test_file_data_engine.cpp)
+target_include_directories(test_file_data_engine PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_file_data_engine PRIVATE ffs_client ffs_meta ffs_backend ffs_data ffs_common)
+add_test(NAME test_file_data_engine COMMAND test_file_data_engine)
+set_tests_properties(test_file_data_engine PROPERTIES LABELS "integration")
+
 add_test(NAME cli_selftest COMMAND $<TARGET_FILE:ffs> selftest)
 set_tests_properties(cli_selftest PROPERTIES LABELS "integration")
