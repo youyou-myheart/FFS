@@ -222,33 +222,129 @@ Status InMemoryMetaStore::RevokeLease(std::string_view route_key, const LeaseGua
 InMemoryChunkEngine::InMemoryChunkEngine(std::uint64_t default_chunk_capacity)
     : default_capacity_(default_chunk_capacity) {}
 
-Result<std::vector<AllocatedChunk>> InMemoryChunkEngine::AllocateChunks(
-    SpaceTier tier,
-    std::string_view /*blob_name*/,
-    std::uint32_t count,
-    std::string_view /*request_id*/) {
-    if (count == 0 || count > 1024U) {
-        return Status::Error(ErrorCode::kInvalidArgument, "chunk count must be in 1..1024");
+Result<CreatedBlob> InMemoryChunkEngine::CreateBlob(SpaceTier tier,
+                                                    std::string_view blob_name,
+                                                    std::uint32_t preallocate_chunks,
+                                                    std::string_view request_id) {
+    if (preallocate_chunks == 0 || preallocate_chunks > 1024U) {
+        return Status::Error(ErrorCode::kInvalidArgument, "preallocate_chunks must be in 1..1024");
     }
     std::lock_guard<std::mutex> lock(mu_);
-    const std::uint64_t seq_id = next_blob_seq_++;
+    if (!request_id.empty()) {
+        if (auto rit = create_receipts_.find(std::string(request_id)); rit != create_receipts_.end()) {
+            return rit->second;
+        }
+    }
     const SpaceId space_id = static_cast<SpaceId>(tier) + 1U;
-    std::vector<AllocatedChunk> out;
-    out.reserve(count);
-    for (std::uint32_t i = 0; i < count; ++i) {
-        const std::uint64_t idx = next_chunk_idx_++;
+    const std::string scoped_name =
+        blob_name.empty() ? std::string() : (std::to_string(space_id) + "/" + std::string(blob_name));
+    if (!scoped_name.empty() && blob_by_name_.count(scoped_name) > 0) {
+        return Status::Error(ErrorCode::kAlreadyExists, "blob_name already exists in this Space");
+    }
+
+    const std::uint64_t seq_id = next_blob_seq_++;
+    ++total_blobs_created_;
+    BlobRecord rec;
+    rec.seq_id = seq_id;
+    rec.space_id = space_id;
+    rec.tier = tier;
+    rec.blob_name = std::string(blob_name);
+    rec.next_cursor = 1;
+
+    CreatedBlob created;
+    created.blob_seq_id = seq_id;
+    created.space_id = space_id;
+    created.chunks.reserve(preallocate_chunks);
+    for (std::uint32_t i = 0; i < preallocate_chunks; ++i) {
+        const std::uint64_t idx = rec.next_cursor++;
         // Compose 32-char lowercase hex chunk id matching FStore's unified 128-bit
         // layout: shard:20 | local_seq:44 | space:8 | index:56.
         std::string id = EncodeFStoreChunkId128(1U, seq_id, static_cast<std::uint8_t>(space_id), idx);
-        out.push_back(AllocatedChunk{
+        created.chunks.push_back(AllocatedChunk{
             .chunk_id = id,
             .blob_seq_id = seq_id,
             .space_id = space_id,
             .capacity = default_capacity_,
         });
-        blob_chunks_[seq_id].push_back(std::move(id));
+        rec.chunk_ids.push_back(std::move(id));
+    }
+
+    if (!scoped_name.empty()) {
+        blob_by_name_[scoped_name] = seq_id;
+    }
+    blobs_[seq_id] = std::move(rec);
+    if (!request_id.empty()) {
+        create_receipts_[std::string(request_id)] = created;
+    }
+    return created;
+}
+
+Result<std::vector<AllocatedChunk>> InMemoryChunkEngine::AllocateMoreChunks(
+    std::uint64_t blob_seq_id,
+    std::uint32_t count,
+    std::string_view request_id) {
+    if (count == 0 || count > 1024U) {
+        return Status::Error(ErrorCode::kInvalidArgument, "chunk count must be in 1..1024");
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    auto bit = blobs_.find(blob_seq_id);
+    if (bit == blobs_.end() || bit->second.deleted) {
+        return Status::Error(ErrorCode::kNotFound, "blob not found or already deleted");
+    }
+    auto& rec = bit->second;
+    if (!request_id.empty()) {
+        if (auto rit = rec.alloc_receipts.find(std::string(request_id)); rit != rec.alloc_receipts.end()) {
+            return rit->second;
+        }
+    }
+    std::vector<AllocatedChunk> out;
+    out.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint64_t idx = rec.next_cursor++;
+        std::string id =
+            EncodeFStoreChunkId128(1U, rec.seq_id, static_cast<std::uint8_t>(rec.space_id), idx);
+        out.push_back(AllocatedChunk{
+            .chunk_id = id,
+            .blob_seq_id = rec.seq_id,
+            .space_id = rec.space_id,
+            .capacity = default_capacity_,
+        });
+        rec.chunk_ids.push_back(std::move(id));
+    }
+    if (!request_id.empty()) {
+        rec.alloc_receipts[std::string(request_id)] = out;
     }
     return out;
+}
+
+Result<std::optional<std::uint64_t>> InMemoryChunkEngine::LookupBlobByName(
+    SpaceTier tier,
+    std::string_view blob_name) {
+    if (blob_name.empty()) {
+        return std::optional<std::uint64_t>{std::nullopt};
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    const SpaceId space_id = static_cast<SpaceId>(tier) + 1U;
+    const std::string scoped_name = std::to_string(space_id) + "/" + std::string(blob_name);
+    auto it = blob_by_name_.find(scoped_name);
+    if (it == blob_by_name_.end()) {
+        return std::optional<std::uint64_t>{std::nullopt};
+    }
+    auto bit = blobs_.find(it->second);
+    if (bit == blobs_.end() || bit->second.deleted) {
+        return std::optional<std::uint64_t>{std::nullopt};
+    }
+    return std::optional<std::uint64_t>{it->second};
+}
+
+Result<std::vector<AllocatedChunk>> InMemoryChunkEngine::AllocateChunks(
+    SpaceTier tier,
+    std::string_view blob_name,
+    std::uint32_t count,
+    std::string_view request_id) {
+    auto created = CreateBlob(tier, blob_name, count, request_id);
+    if (!created) return created.status();
+    return std::move(created.value().chunks);
 }
 
 Status InMemoryChunkEngine::CreateChunk(const AllocatedChunk& chunk) {
@@ -363,18 +459,38 @@ Result<ChunkReadResult> InMemoryChunkEngine::ReadChunk(std::string_view chunk_id
 
 Status InMemoryChunkEngine::DeleteBlob(std::uint64_t blob_seq_id) {
     std::lock_guard<std::mutex> lock(mu_);
-    auto it = blob_chunks_.find(blob_seq_id);
-    if (it == blob_chunks_.end()) {
+    auto it = blobs_.find(blob_seq_id);
+    if (it == blobs_.end()) {
         return Status::Ok();
     }
-    for (const auto& cid : it->second) {
+    it->second.deleted = true;
+    for (const auto& cid : it->second.chunk_ids) {
         auto cit = chunks_.find(cid);
         if (cit != chunks_.end()) {
             cit->second.deleted = true;
             cit->second.bytes.clear();
         }
     }
+    if (!it->second.blob_name.empty()) {
+        const std::string scoped_name =
+            std::to_string(it->second.space_id) + "/" + it->second.blob_name;
+        blob_by_name_.erase(scoped_name);
+    }
     return Status::Ok();
+}
+
+std::uint64_t InMemoryChunkEngine::TotalBlobsCreated() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return total_blobs_created_;
+}
+
+std::size_t InMemoryChunkEngine::ActiveBlobCount() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::size_t count = 0;
+    for (const auto& [_, b] : blobs_) {
+        if (!b.deleted) ++count;
+    }
+    return count;
 }
 
 }  // namespace ffsys::backend

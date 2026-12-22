@@ -10,17 +10,23 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 
 namespace ffsys::data {
 
 struct FileDataOptions {
-    std::uint64_t inline_max_bytes = kDefaultInlineMaxBytes; // Default 4 KiB whole-file inline cap
-    std::size_t max_rpc_bytes = 8ULL * 1024ULL * 1024ULL;    // FStore single RPC append/read cap
+    std::uint64_t inline_max_bytes = kDefaultInlineMaxBytes;  // Default 4 KiB whole-file inline cap
+    std::size_t max_rpc_bytes = 8ULL * 1024ULL * 1024ULL;     // FStore single RPC append/read cap
     SpaceTier default_tier = SpaceTier::kHotReplica;
-    bool freeze_on_commit = true;                            // Freeze closed chunks for fast single-replica read
-    int max_chunk_roll_retries = 2;                          // Fail-fast chunk rolling on replica failure
+    bool freeze_on_commit = true;   // Freeze closed chunks for fast single-replica read
+    int max_chunk_roll_retries = 2; // Fail-fast chunk rolling within segment on replica failure
+    std::uint32_t default_preallocate_chunks = 8;
+    std::uint32_t default_refill_chunks = 8;
 };
 
 struct WriteOptions {
@@ -30,11 +36,84 @@ struct WriteOptions {
     SpaceTier tier = SpaceTier::kHotReplica;
 };
 
+struct WriteSessionOptions {
+    SpaceTier tier = SpaceTier::kHotReplica;
+    std::uint32_t preallocate_chunks = 0;  // 0 => use FileDataOptions::default_preallocate_chunks
+    std::uint32_t refill_chunks = 0;       // 0 => use FileDataOptions::default_refill_chunks
+    LeaseId lease_id = 0;
+    // When true, appends consecutive writes into the same open Chunk inside this session's
+    // Segment Blob until full or Flush()/Close(), minimizing chunk count on small sequential writes.
+    bool pack_writes_in_open_chunk = false;
+};
+
+class FileDataEngine;
+
+// Exclusive single-writer handle implementing the 1:W File-Writer Segment Blob mapping:
+//   - Lazily creates at most ONE FStore Segment Blob for this (file, writer_session) pair
+//     using crash-safe seg_intent/<blob_name> -> CreateBlob -> seg/<blob_seq_id>.
+//   - Reuses the same Segment Blob via AllocateMoreChunks(blob_seq_id, batch), so single-writer
+//     files degenerate cleanly to 1 File : 1 Blob while N-to-1 parallel writers hold disjoint
+//     Segment Blobs with zero FStore Blob Lease contention.
+//   - Seals the Segment Blob on Close() so Truncate/Unlink/Compaction can safely DeleteBlob.
+class FileWriteSession {
+public:
+    FileWriteSession(FileDataEngine& engine,
+                     Ino ino,
+                     std::string session_id,
+                     WriteSessionOptions opts = {});
+    ~FileWriteSession();
+
+    FileWriteSession(const FileWriteSession&) = delete;
+    FileWriteSession& operator=(const FileWriteSession&) = delete;
+
+    Result<std::size_t> Write(std::uint64_t offset,
+                              std::span<const std::byte> data,
+                              Gen detached_commit_gen = 0);
+
+    Result<std::size_t> WriteString(std::uint64_t offset,
+                                    std::string_view data,
+                                    Gen detached_commit_gen = 0);
+
+    // Freezes any active open chunk so all written data is immediately Frozen-readable.
+    Status Flush();
+
+    // Flushes any active chunk and marks this Segment Blob SEALED in MetaEngine.
+    Status Close();
+
+    Ino ino() const noexcept { return ino_; }
+    const std::string& session_id() const noexcept { return session_id_; }
+    std::uint64_t blob_seq_id() const noexcept { return blob_seq_id_; }
+    std::uint64_t allocated_chunks() const noexcept { return allocated_chunks_; }
+    bool is_closed() const noexcept { return closed_; }
+
+private:
+    Status EnsureSegmentCreated();
+    Result<backend::AllocatedChunk> TakeNextChunk();
+    Result<Extent> WriteSlotPayload(std::uint64_t file_offset,
+                                    std::span<const std::byte> payload);
+
+    FileDataEngine& engine_;
+    Ino ino_ = 0;
+    std::string session_id_;
+    WriteSessionOptions opts_;
+
+    std::uint64_t blob_seq_id_ = 0;
+    SpaceId space_id_ = 0;
+    std::string blob_name_;
+    std::uint64_t allocated_chunks_ = 0;
+    std::deque<backend::AllocatedChunk> ready_chunks_;
+
+    // Optional open chunk reused across multiple writes when pack_writes_in_open_chunk == true.
+    std::optional<backend::AllocatedChunk> active_chunk_;
+    std::uint64_t active_chunk_offset_ = 0;
+    bool closed_ = false;
+};
+
 // End-to-end file data plane connecting MetaEngine + IChunkEngine + IBufferPool + ExtentMap.
-// Enforces the two-state model:
-//   - Whole-file Inline (<= inline_max_bytes) with atomic promotion to Chunk on growth
-//   - Fixed 64 MiB logical chunk slots with 8 MiB chunked async I/O, zero-filled holes,
-//     fail-fast chunk rolling, and detached N-to-1 parallel writes.
+// Enforces the layered File <-> FStore Blob mapping:
+//   - <= inline_max_bytes (4 KiB): 0 Blobs (whole-file Inline), atomically promoted on growth
+//   - > inline_max_bytes: fixed 64 MiB logical chunk slots backed by 1:W File-Writer Segment Blobs,
+//     8 MiB chunked async I/O, zero-filled holes, fail-fast chunk rolling, and detached N-to-1 writes.
 class FileDataEngine {
 public:
     FileDataEngine(meta::MetaEngine& meta,
@@ -42,6 +121,13 @@ public:
                    IBufferPool& pool,
                    FileDataOptions opts = {});
 
+    // Opens a dedicated single-writer Segment Blob session for this file (recommended for
+    // multi-write streams and N-to-1 parallel GPU ranks: 1 writer = 1 Segment Blob).
+    std::unique_ptr<FileWriteSession> OpenWriteSession(Ino ino,
+                                                       std::string session_id,
+                                                       WriteSessionOptions opts = {});
+
+    // Stateless one-shot write convenience wrapper (creates and seals a transient write session).
     Result<std::size_t> Write(Ino ino,
                               std::uint64_t offset,
                               std::span<const std::byte> data,
@@ -60,10 +146,9 @@ public:
     Status FlushBarrier(Ino ino, std::uint64_t min_file_size);
 
 private:
-    Result<Extent> WriteSlotToNewChunk(Ino ino,
-                                       std::uint64_t file_offset,
-                                       std::span<const std::byte> payload,
-                                       SpaceTier tier);
+    friend class FileWriteSession;
+
+    std::uint64_t NextOpSeq() noexcept { return op_seq_.fetch_add(1, std::memory_order_relaxed); }
 
     meta::MetaEngine& meta_;
     backend::IChunkEngine& chunks_;

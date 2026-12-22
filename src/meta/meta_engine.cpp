@@ -187,6 +187,62 @@ bool DecodeDentry(std::string_view name, std::string_view raw, Dentry& d) {
     return true;
 }
 
+std::string EncodeFileSegment(const FileSegment& s) {
+    std::string out;
+    AppendU32(out, kCodecVersion);
+    AppendU64(out, s.blob_seq_id);
+    AppendU32(out, s.space_id);
+    AppendU8(out, static_cast<std::uint8_t>(s.tier));
+    AppendStr(out, s.blob_name);
+    AppendStr(out, s.owner_session_id);
+    AppendU64(out, s.lease_id);
+    AppendU64(out, s.allocated_chunks);
+    AppendU8(out, static_cast<std::uint8_t>(s.state));
+    AppendU64(out, s.created_at_ns);
+    AppendU64(out, s.sealed_at_ns);
+    return out;
+}
+
+bool DecodeFileSegment(std::string_view raw, FileSegment& s) {
+    Reader r(raw);
+    std::uint32_t ver = 0;
+    std::uint8_t tier = 0, state = 0;
+    if (!r.ReadU32(ver) || ver != kCodecVersion) return false;
+    if (!r.ReadU64(s.blob_seq_id) || !r.ReadU32(s.space_id) || !r.ReadU8(tier) ||
+        !r.ReadStr(s.blob_name) || !r.ReadStr(s.owner_session_id) || !r.ReadU64(s.lease_id) ||
+        !r.ReadU64(s.allocated_chunks) || !r.ReadU8(state) || !r.ReadU64(s.created_at_ns) ||
+        !r.ReadU64(s.sealed_at_ns)) {
+        return false;
+    }
+    s.tier = static_cast<SpaceTier>(tier);
+    s.state = static_cast<SegmentState>(state);
+    return true;
+}
+
+std::string EncodeSegmentIntent(const SegmentIntent& i) {
+    std::string out;
+    AppendU32(out, kCodecVersion);
+    AppendStr(out, i.blob_name);
+    AppendU8(out, static_cast<std::uint8_t>(i.tier));
+    AppendStr(out, i.owner_session_id);
+    AppendU64(out, i.lease_id);
+    AppendU64(out, i.created_at_ns);
+    return out;
+}
+
+bool DecodeSegmentIntent(std::string_view raw, SegmentIntent& i) {
+    Reader r(raw);
+    std::uint32_t ver = 0;
+    std::uint8_t tier = 0;
+    if (!r.ReadU32(ver) || ver != kCodecVersion) return false;
+    if (!r.ReadStr(i.blob_name) || !r.ReadU8(tier) || !r.ReadStr(i.owner_session_id) ||
+        !r.ReadU64(i.lease_id) || !r.ReadU64(i.created_at_ns)) {
+        return false;
+    }
+    i.tier = static_cast<SpaceTier>(tier);
+    return true;
+}
+
 std::string EncodeExtent(const Extent& e) {
     std::string out;
     AppendU32(out, kCodecVersion);
@@ -1010,6 +1066,38 @@ Status MetaEngine::ReclaimInode(Ino ino) {
         }
         auto wr = store_.ConditionalWrite(del_ext);
         if (!wr) return wr.status();
+    }
+
+    // Step 1b: Scan all seg/* and seg_intent/* keys so every 1:W File-Writer Segment Blob
+    // owned by this file is reclaimed (even if it had 0 committed extents).
+    for (const std::string& prefix : {MetaKeys::SegmentPrefix(), MetaKeys::SegmentIntentPrefix()}) {
+        while (true) {
+            backend::KvScanRequest scan;
+            scan.route_key = RouteKeys::InoGroup(ino);
+            scan.prefix = prefix;
+            scan.limit = 512;
+            auto page = store_.Scan(scan);
+            if (!page) return page.status();
+            if (page.value().entries.empty()) break;
+
+            backend::ConditionalWriteRequest del_seg;
+            del_seg.route_key = RouteKeys::InoGroup(ino);
+            del_seg.request_id = NextRequestId("reclaim-seg");
+            for (const auto& kv : page.value().entries) {
+                if (prefix == MetaKeys::SegmentPrefix()) {
+                    FileSegment seg;
+                    if (DecodeFileSegment(kv.value, seg) && seg.blob_seq_id != 0) {
+                        blobs_to_gc.insert(seg.blob_seq_id);
+                    }
+                }
+                del_seg.mutations.push_back(backend::KvMutation{
+                    .op = backend::KvMutation::Op::kDelete,
+                    .key = kv.key,
+                });
+            }
+            auto wr = store_.ConditionalWrite(del_seg);
+            if (!wr) return wr.status();
+        }
     }
 
     for (std::uint64_t seq : blobs_to_gc) {
@@ -2263,10 +2351,6 @@ Status MetaEngine::Truncate(Ino ino, std::uint64_t new_size) {
                     break;  // Concurrent update; outer loop will retry cleanly.
                 }
             }
-            for (std::uint64_t seq : gc_blobs) {
-                (void)EnqueueBlobGc(seq);
-            }
-
             // Step B: Atomically update attr.size AND insert a zero-shadow extent
             // covering [new_size, slot_end) in boundary_slot (if new_size < slot_end).
             const Gen hole_gen = attr.next_extent_gen++;
@@ -2303,7 +2387,44 @@ Status MetaEngine::Truncate(Ino ino, std::uint64_t new_size) {
 
             auto wr = store_.ConditionalWrite(req);
             if (!wr) return wr.status();
-            if (wr.value().matched) return Status::Ok();
+            if (wr.value().matched) {
+                // Step C (Safe Segment Blob GC): Only enqueue a truncated blob_seq_id for
+                // DeleteBlob when NO remaining live extent in [0..boundary_slot] still
+                // references it AND no ACTIVE writer segment still holds its Blob lease!
+                if (!gc_blobs.empty()) {
+                    std::unordered_set<std::uint64_t> still_referenced;
+                    auto live_exts = ListExtents(ino);
+                    if (live_exts.ok()) {
+                        for (const auto& e : live_exts.value()) {
+                            if (!e.is_hole && e.blob_seq_id != 0) {
+                                still_referenced.insert(e.blob_seq_id);
+                            }
+                        }
+                    }
+                    for (std::uint64_t seq : gc_blobs) {
+                        if (still_referenced.count(seq) > 0) continue;
+                        auto seg_raw = store_.Get(route, MetaKeys::Segment(seq));
+                        if (seg_raw.ok() && seg_raw.value().value.has_value()) {
+                            FileSegment seg;
+                            if (DecodeFileSegment(*seg_raw.value().value, seg)) {
+                                if (seg.state == SegmentState::kActive) {
+                                    continue;  // Active writer still owns this Blob lease.
+                                }
+                                backend::ConditionalWriteRequest del_seg;
+                                del_seg.route_key = route;
+                                del_seg.request_id = NextRequestId("trunc-del-seg");
+                                del_seg.mutations.push_back(backend::KvMutation{
+                                    .op = backend::KvMutation::Op::kDelete,
+                                    .key = MetaKeys::Segment(seq),
+                                });
+                                (void)store_.ConditionalWrite(del_seg);
+                            }
+                        }
+                        (void)EnqueueBlobGc(seq);
+                    }
+                }
+                return Status::Ok();
+            }
             continue;
         }
 
@@ -2346,6 +2467,220 @@ Status MetaEngine::Truncate(Ino ino, std::uint64_t new_size) {
     return Status::Error(ErrorCode::kConflict, "concurrent modification during truncate");
 }
 
+Status MetaEngine::RecordSegmentIntent(Ino ino, const SegmentIntent& intent) {
+    if (intent.blob_name.empty()) {
+        return Status::Error(ErrorCode::kInvalidArgument, "segment intent requires blob_name");
+    }
+    SegmentIntent copy = intent;
+    if (copy.created_at_ns == 0) copy.created_at_ns = NowNs();
+
+    backend::ConditionalWriteRequest req;
+    req.route_key = RouteKeys::InoGroup(ino);
+    req.request_id = NextRequestId("seg-intent");
+    req.compares.push_back(backend::KvCompare{
+        .key = MetaKeys::InodeAttr(),
+        .expected_exists = true,
+    });
+    req.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kPut,
+        .key = MetaKeys::SegmentIntent(copy.blob_name),
+        .value = EncodeSegmentIntent(copy),
+    });
+    auto wr = store_.ConditionalWrite(req);
+    if (!wr) return wr.status();
+    if (!wr.value().matched) {
+        return Status::Error(ErrorCode::kNotFound, "inode missing when recording segment intent");
+    }
+    return Status::Ok();
+}
+
+Status MetaEngine::ClearSegmentIntent(Ino ino, std::string_view blob_name) {
+    if (blob_name.empty()) return Status::Ok();
+    backend::ConditionalWriteRequest req;
+    req.route_key = RouteKeys::InoGroup(ino);
+    req.request_id = NextRequestId("clear-seg-intent");
+    req.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kDelete,
+        .key = MetaKeys::SegmentIntent(blob_name),
+    });
+    auto wr = store_.ConditionalWrite(req);
+    if (!wr) return wr.status();
+    return Status::Ok();
+}
+
+Status MetaEngine::RegisterSegment(Ino ino, const FileSegment& segment) {
+    if (segment.blob_seq_id == 0) {
+        return Status::Error(ErrorCode::kInvalidArgument, "segment requires non-zero blob_seq_id");
+    }
+    FileSegment copy = segment;
+    if (copy.created_at_ns == 0) copy.created_at_ns = NowNs();
+
+    backend::ConditionalWriteRequest req;
+    req.route_key = RouteKeys::InoGroup(ino);
+    req.request_id = NextRequestId("reg-seg");
+    req.compares.push_back(backend::KvCompare{
+        .key = MetaKeys::InodeAttr(),
+        .expected_exists = true,
+    });
+    req.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kPut,
+        .key = MetaKeys::Segment(copy.blob_seq_id),
+        .value = EncodeFileSegment(copy),
+    });
+    if (!copy.blob_name.empty()) {
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kDelete,
+            .key = MetaKeys::SegmentIntent(copy.blob_name),
+        });
+    }
+    auto wr = store_.ConditionalWrite(req);
+    if (!wr) return wr.status();
+    if (!wr.value().matched) {
+        return Status::Error(ErrorCode::kNotFound, "inode missing when registering segment");
+    }
+    return Status::Ok();
+}
+
+Status MetaEngine::SealSegment(Ino ino, std::uint64_t blob_seq_id, std::uint64_t allocated_chunks) {
+    if (blob_seq_id == 0) {
+        return Status::Error(ErrorCode::kInvalidArgument, "blob_seq_id required");
+    }
+    const std::string route = RouteKeys::InoGroup(ino);
+    const std::string key = MetaKeys::Segment(blob_seq_id);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(route, key);
+        if (!raw) return raw.status();
+        if (!raw.value().value.has_value()) {
+            return Status::Error(ErrorCode::kNotFound, "segment not found");
+        }
+        FileSegment seg;
+        if (!DecodeFileSegment(*raw.value().value, seg)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt file segment record");
+        }
+        seg.state = SegmentState::kSealed;
+        seg.allocated_chunks = std::max(seg.allocated_chunks, allocated_chunks);
+        if (seg.sealed_at_ns == 0) seg.sealed_at_ns = NowNs();
+
+        backend::ConditionalWriteRequest req;
+        req.route_key = route;
+        req.request_id = NextRequestId("seal-seg");
+        req.compares.push_back(backend::KvCompare{
+            .key = key,
+            .expected_value = *raw.value().value,
+        });
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = key,
+            .value = EncodeFileSegment(seg),
+        });
+        auto wr = store_.ConditionalWrite(req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) return Status::Ok();
+    }
+    return Status::Error(ErrorCode::kConflict, "contention sealing file segment");
+}
+
+Result<std::vector<FileSegment>> MetaEngine::ListSegments(Ino ino) {
+    std::vector<FileSegment> out;
+    std::optional<std::string> cursor;
+    while (true) {
+        backend::KvScanRequest scan;
+        scan.route_key = RouteKeys::InoGroup(ino);
+        scan.prefix = MetaKeys::SegmentPrefix();
+        scan.after_key = cursor;
+        scan.limit = 512;
+        auto page = store_.Scan(scan);
+        if (!page) return page.status();
+        for (const auto& kv : page.value().entries) {
+            FileSegment seg;
+            if (!DecodeFileSegment(kv.value, seg)) {
+                return Status::Error(ErrorCode::kIoError, "corrupt segment entry");
+            }
+            out.push_back(std::move(seg));
+        }
+        if (!page.value().next_after_key.has_value()) break;
+        cursor = page.value().next_after_key;
+    }
+    return out;
+}
+
+Result<std::vector<SegmentIntent>> MetaEngine::ListSegmentIntents(Ino ino) {
+    std::vector<SegmentIntent> out;
+    std::optional<std::string> cursor;
+    while (true) {
+        backend::KvScanRequest scan;
+        scan.route_key = RouteKeys::InoGroup(ino);
+        scan.prefix = MetaKeys::SegmentIntentPrefix();
+        scan.after_key = cursor;
+        scan.limit = 512;
+        auto page = store_.Scan(scan);
+        if (!page) return page.status();
+        for (const auto& kv : page.value().entries) {
+            SegmentIntent intent;
+            if (!DecodeSegmentIntent(kv.value, intent)) {
+                return Status::Error(ErrorCode::kIoError, "corrupt segment intent entry");
+            }
+            out.push_back(std::move(intent));
+        }
+        if (!page.value().next_after_key.has_value()) break;
+        cursor = page.value().next_after_key;
+    }
+    return out;
+}
+
+Result<std::size_t> MetaEngine::RecoverAbandonedSegmentIntents(Ino ino,
+                                                               backend::IChunkEngine& chunks) {
+    auto intents = ListSegmentIntents(ino);
+    if (!intents) return intents.status();
+    std::size_t recovered = 0;
+    for (const auto& intent : intents.value()) {
+        auto found = chunks.LookupBlobByName(intent.tier, intent.blob_name);
+        if (!found) return found.status();
+        if (found.value().has_value()) {
+            // Writer crashed after CreateBlob succeeded but before RegisterSegment;
+            // no extents were ever committed for it, so safely enqueue physical DeleteBlob.
+            if (auto st = EnqueueBlobGc(*found.value()); !st) return st;
+        }
+        if (auto st = ClearSegmentIntent(ino, intent.blob_name); !st) return st;
+        ++recovered;
+    }
+    return recovered;
+}
+
+Result<std::size_t> MetaEngine::ReclaimUnreferencedSealedSegments(Ino ino) {
+    auto segs = ListSegments(ino);
+    if (!segs) return segs.status();
+    auto exts = ListExtents(ino);
+    if (!exts) return exts.status();
+
+    std::unordered_set<std::uint64_t> referenced;
+    for (const auto& e : exts.value()) {
+        if (!e.is_hole && e.blob_seq_id != 0) {
+            referenced.insert(e.blob_seq_id);
+        }
+    }
+
+    std::size_t reclaimed = 0;
+    const std::string route = RouteKeys::InoGroup(ino);
+    for (const auto& seg : segs.value()) {
+        if (seg.state == SegmentState::kActive) continue;
+        if (referenced.count(seg.blob_seq_id) > 0) continue;
+
+        backend::ConditionalWriteRequest del_seg;
+        del_seg.route_key = route;
+        del_seg.request_id = NextRequestId("reclaim-sealed-seg");
+        del_seg.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kDelete,
+            .key = MetaKeys::Segment(seg.blob_seq_id),
+        });
+        auto wr = store_.ConditionalWrite(del_seg);
+        if (!wr) return wr.status();
+        if (auto st = EnqueueBlobGc(seg.blob_seq_id); !st) return st;
+        ++reclaimed;
+    }
+    return reclaimed;
+}
+
 Result<std::vector<std::uint64_t>> MetaEngine::ListPendingBlobGcs() {
     std::vector<std::uint64_t> seqs;
     for (std::uint32_t b = 0; b < kGcBucketCount; ++b) {
@@ -2365,6 +2700,26 @@ Result<std::vector<std::uint64_t>> MetaEngine::ListPendingBlobGcs() {
         }
     }
     return seqs;
+}
+
+Result<std::size_t> MetaEngine::DrainPendingBlobGcs(backend::IChunkEngine& chunks) {
+    auto pending = ListPendingBlobGcs();
+    if (!pending) return pending.status();
+    std::size_t drained = 0;
+    for (std::uint64_t seq : pending.value()) {
+        if (auto st = chunks.DeleteBlob(seq); !st) return st;
+        backend::ConditionalWriteRequest del_gc;
+        del_gc.route_key = RouteKeys::Gc(GcBucketFor(seq));
+        del_gc.request_id = NextRequestId("drain-blob-gc");
+        del_gc.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kDelete,
+            .key = MetaKeys::BlobGc(seq),
+        });
+        auto wr = store_.ConditionalWrite(del_gc);
+        if (!wr) return wr.status();
+        ++drained;
+    }
+    return drained;
 }
 
 Result<std::vector<Ino>> MetaEngine::ListPendingOrphanGcs() {

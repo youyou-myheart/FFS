@@ -70,6 +70,20 @@ public:
         return kCapFrozenFastRead;
     }
 
+    Result<CreatedBlob> CreateBlob(SpaceTier tier,
+                                   std::string_view blob_name,
+                                   std::uint32_t preallocate_chunks,
+                                   std::string_view request_id) override;
+
+    Result<std::vector<AllocatedChunk>> AllocateMoreChunks(
+        std::uint64_t blob_seq_id,
+        std::uint32_t count,
+        std::string_view request_id) override;
+
+    Result<std::optional<std::uint64_t>> LookupBlobByName(
+        SpaceTier tier,
+        std::string_view blob_name) override;
+
     Result<std::vector<AllocatedChunk>> AllocateChunks(
         SpaceTier tier,
         std::string_view blob_name,
@@ -97,6 +111,10 @@ public:
 
     Status DeleteBlob(std::uint64_t blob_seq_id) override;
 
+    // Inspection helpers for verifying 1:W File-Writer Segment Blob reuse & GC.
+    std::uint64_t TotalBlobsCreated() const;
+    std::size_t ActiveBlobCount() const;
+
 private:
     struct ChunkRecord {
         std::uint64_t blob_seq_id = 0;
@@ -106,12 +124,25 @@ private:
         std::vector<std::byte> bytes;
     };
 
-    std::mutex mu_;
+    struct BlobRecord {
+        std::uint64_t seq_id = 0;
+        SpaceId space_id = 0;
+        SpaceTier tier = SpaceTier::kHotReplica;
+        std::string blob_name;
+        std::uint64_t next_cursor = 1;
+        bool deleted = false;
+        std::vector<std::string> chunk_ids;
+        std::unordered_map<std::string, std::vector<AllocatedChunk>> alloc_receipts;
+    };
+
+    mutable std::mutex mu_;
     std::uint64_t default_capacity_;
     std::uint64_t next_blob_seq_ = 1;
-    std::uint64_t next_chunk_idx_ = 1;
+    std::uint64_t total_blobs_created_ = 0;
     std::unordered_map<std::string, ChunkRecord> chunks_;
-    std::unordered_map<std::uint64_t, std::vector<std::string>> blob_chunks_;
+    std::unordered_map<std::uint64_t, BlobRecord> blobs_;
+    std::unordered_map<std::string, std::uint64_t> blob_by_name_;
+    std::unordered_map<std::string, CreatedBlob> create_receipts_;
 };
 
 }  // namespace ffsys::backend

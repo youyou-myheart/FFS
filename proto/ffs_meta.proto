@@ -161,6 +161,37 @@ message ExtentPB {
   uint64 logical_chunk_idx = 12;       // file_offset / 64MiB
 }
 
+enum SegmentState {
+  SEGMENT_ACTIVE = 0;                  // Owned exclusively by one writer session holding Blob lease
+  SEGMENT_SEALED = 1;                  // Writer closed/rolled; no more chunks will be allocated
+  SEGMENT_RETIRED = 2;                 // Unreferenced; queued for DeleteBlob physical GC
+}
+
+// Stored in route_key = "ino:<ino>", key = "seg/<be64(blob_seq_id)>"
+// Tracks 1:W File-Writer Segment Blobs belonging exclusively to this file.
+message FileSegmentPB {
+  uint64 blob_seq_id = 1;
+  uint32 space_id = 2;
+  SpaceTier tier = 3;
+  string blob_name = 4;
+  string owner_session_id = 5;
+  uint64 lease_id = 6;
+  uint64 allocated_chunks = 7;
+  SegmentState state = 8;
+  uint64 created_at_ns = 9;
+  uint64 sealed_at_ns = 10;
+}
+
+// Stored in route_key = "ino:<ino>", key = "seg_intent/<blob_name>"
+// Crash-recovery intent written before CreateBlob so orphan Blobs are reclaimed if writer crashes.
+message SegmentIntentPB {
+  string blob_name = 1;
+  SpaceTier tier = 2;
+  string owner_session_id = 3;
+  uint64 lease_id = 4;
+  uint64 created_at_ns = 5;
+}
+
 message CapHolderPB {
   string session_id = 1;
   uint64 lease_id = 2;

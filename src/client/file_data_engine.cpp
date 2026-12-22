@@ -8,78 +8,212 @@
 
 namespace ffsys::data {
 
-FileDataEngine::FileDataEngine(meta::MetaEngine& meta,
-                               backend::IChunkEngine& chunks,
-                               IBufferPool& pool,
-                               FileDataOptions opts)
-    : meta_(meta), chunks_(chunks), pool_(pool), opts_(opts) {}
+FileWriteSession::FileWriteSession(FileDataEngine& engine,
+                                   Ino ino,
+                                   std::string session_id,
+                                   WriteSessionOptions opts)
+    : engine_(engine),
+      ino_(ino),
+      session_id_(std::move(session_id)),
+      opts_(opts) {
+    if (opts_.preallocate_chunks == 0) {
+        opts_.preallocate_chunks = std::max<std::uint32_t>(1U, engine_.opts_.default_preallocate_chunks);
+    }
+    if (opts_.refill_chunks == 0) {
+        opts_.refill_chunks = std::max<std::uint32_t>(1U, engine_.opts_.default_refill_chunks);
+    }
+}
 
-Result<Extent> FileDataEngine::WriteSlotToNewChunk(Ino ino,
-                                                   std::uint64_t file_offset,
-                                                   std::span<const std::byte> payload,
-                                                   SpaceTier tier) {
+FileWriteSession::~FileWriteSession() {
+    if (!closed_) {
+        (void)Close();
+    }
+}
+
+Status FileWriteSession::EnsureSegmentCreated() {
+    if (blob_seq_id_ != 0) return Status::Ok();
+
+    const std::uint64_t seq = engine_.NextOpSeq();
+    blob_name_ = "ffs-ino-" + std::to_string(ino_) + "-" + session_id_ + "-" + std::to_string(seq);
+    const std::string req_id = "ffs-create-seg-" + std::to_string(seq);
+
+    // Step 1: Persist crash-recovery intent BEFORE calling FStore CreateBlob so any crash
+    // between CreateBlob and RegisterSegment can be deterministically reclaimed by GC.
+    SegmentIntent intent{
+        .blob_name = blob_name_,
+        .tier = opts_.tier,
+        .owner_session_id = session_id_,
+        .lease_id = opts_.lease_id,
+    };
+    if (auto st = engine_.meta_.RecordSegmentIntent(ino_, intent); !st) {
+        blob_name_.clear();
+        return st;
+    }
+
+    // Step 2: Create single-writer FStore Segment Blob with initial preallocated chunks.
+    auto created = engine_.chunks_
+                       .CreateBlobAsync(opts_.tier, blob_name_, opts_.preallocate_chunks, req_id)
+                       .get();
+    if (!created) {
+        (void)engine_.meta_.ClearSegmentIntent(ino_, blob_name_);
+        blob_name_.clear();
+        return created.status();
+    }
+
+    blob_seq_id_ = created.value().blob_seq_id;
+    space_id_ = created.value().space_id;
+    allocated_chunks_ = created.value().chunks.size();
+    for (auto& ch : created.value().chunks) {
+        ready_chunks_.push_back(std::move(ch));
+    }
+
+    // Step 3: Atomically register seg/<blob_seq_id> and clear seg_intent/<blob_name>.
+    FileSegment seg{
+        .blob_seq_id = blob_seq_id_,
+        .space_id = space_id_,
+        .tier = opts_.tier,
+        .blob_name = blob_name_,
+        .owner_session_id = session_id_,
+        .lease_id = opts_.lease_id,
+        .allocated_chunks = allocated_chunks_,
+        .state = SegmentState::kActive,
+    };
+    if (auto st = engine_.meta_.RegisterSegment(ino_, seg); !st) {
+        // File may have been unlinked concurrently; delete the unattached Blob immediately.
+        (void)engine_.chunks_.DeleteBlob(blob_seq_id_);
+        (void)engine_.meta_.ClearSegmentIntent(ino_, blob_name_);
+        blob_seq_id_ = 0;
+        ready_chunks_.clear();
+        blob_name_.clear();
+        return st;
+    }
+    return Status::Ok();
+}
+
+Result<backend::AllocatedChunk> FileWriteSession::TakeNextChunk() {
+    if (auto st = EnsureSegmentCreated(); !st) return st;
+
+    if (ready_chunks_.empty()) {
+        const std::uint64_t seq = engine_.NextOpSeq();
+        const std::string req_id = "ffs-refill-seg-" + std::to_string(seq);
+        auto more = engine_.chunks_
+                        .AllocateMoreChunksAsync(blob_seq_id_, opts_.refill_chunks, req_id)
+                        .get();
+        if (!more) return more.status();
+        if (more.value().empty()) {
+            return Status::Error(ErrorCode::kIoError, "AllocateMoreChunks returned 0 chunks");
+        }
+        allocated_chunks_ += more.value().size();
+        for (auto& ch : more.value()) {
+            ready_chunks_.push_back(std::move(ch));
+        }
+    }
+
+    backend::AllocatedChunk ch = std::move(ready_chunks_.front());
+    ready_chunks_.pop_front();
+    return ch;
+}
+
+Result<Extent> FileWriteSession::WriteSlotPayload(std::uint64_t file_offset,
+                                                  std::span<const std::byte> payload) {
     if (payload.empty()) {
         return Status::Error(ErrorCode::kInvalidArgument, "cannot write empty chunk payload");
     }
 
     Status last_err = Status::Error(ErrorCode::kIoError, "chunk write failed");
-    for (int attempt = 0; attempt <= opts_.max_chunk_roll_retries; ++attempt) {
-        const std::uint64_t seq = op_seq_.fetch_add(1, std::memory_order_relaxed);
-        const std::string blob_name =
-            "ffs-ino-" + std::to_string(ino) + "-" + std::to_string(seq);
-        const std::string req_id = "ffs-alloc-" + std::to_string(seq);
+    for (int attempt = 0; attempt <= engine_.opts_.max_chunk_roll_retries; ++attempt) {
+        bool using_active = false;
+        backend::AllocatedChunk ch;
+        std::uint64_t start_chunk_off = 0;
 
-        auto alloc = chunks_.AllocateChunksAsync(tier, blob_name, 1, req_id).get();
-        if (!alloc) {
-            last_err = alloc.status();
-            continue;
-        }
-        if (alloc.value().empty()) {
-            last_err = Status::Error(ErrorCode::kIoError, "backend allocated 0 chunks");
-            continue;
-        }
-        const auto& ch = alloc.value()[0];
-        if (auto st = chunks_.CreateChunkAsync(ch).get(); !st) {
-            last_err = st;
-            continue;
+        if (opts_.pack_writes_in_open_chunk && active_chunk_.has_value()) {
+            if (active_chunk_offset_ + payload.size() <= active_chunk_->capacity) {
+                ch = *active_chunk_;
+                start_chunk_off = active_chunk_offset_;
+                using_active = true;
+            } else {
+                // Current open chunk is full: freeze it and roll to the next preallocated chunk.
+                if (auto st = Flush(); !st) {
+                    last_err = st;
+                    active_chunk_.reset();
+                    active_chunk_offset_ = 0;
+                    continue;
+                }
+            }
         }
 
-        // Stream payload in <= max_rpc_bytes (8 MiB) zero-copy aligned chunks.
+        if (!using_active) {
+            auto next = TakeNextChunk();
+            if (!next) {
+                last_err = next.status();
+                continue;
+            }
+            ch = std::move(next.value());
+            if (auto st = engine_.chunks_.CreateChunkAsync(ch).get(); !st) {
+                last_err = st;
+                continue;
+            }
+            start_chunk_off = 0;
+        }
+
+        // Stream payload in <= max_rpc_bytes (8 MiB) zero-copy aligned buffers.
         bool append_ok = true;
-        std::uint64_t chunk_off = 0;
-        while (chunk_off < payload.size()) {
+        std::uint64_t written = 0;
+        while (written < payload.size()) {
             const std::size_t take = std::min<std::size_t>(
-                opts_.max_rpc_bytes, payload.size() - static_cast<std::size_t>(chunk_off));
-            BufferHandle buf = pool_.Allocate(take);
-            std::memcpy(buf.data(), payload.data() + chunk_off, take);
-            auto app = chunks_.AppendAsync(ch.chunk_id, chunk_off, buf).get();
+                engine_.opts_.max_rpc_bytes, payload.size() - static_cast<std::size_t>(written));
+            BufferHandle buf = engine_.pool_.Allocate(take);
+            std::memcpy(buf.data(), payload.data() + written, take);
+            auto app = engine_.chunks_.AppendAsync(ch.chunk_id, start_chunk_off + written, buf).get();
             if (!app) {
                 last_err = app.status();
                 append_ok = false;
                 break;
             }
-            chunk_off += take;
+            written += take;
         }
         if (!append_ok) {
-            // Fail-Fast Chunk Rolling: abandon broken chunk and roll to a fresh chunk.
-            (void)chunks_.DeleteBlob(ch.blob_seq_id);
+            // Fail-Fast Chunk Rolling inside the same Segment Blob: abandon only this broken
+            // chunk and roll to the next healthy preallocated chunk (never delete the whole
+            // Segment Blob since earlier chunks in it may already be committed!).
+            if (using_active) {
+                active_chunk_.reset();
+                active_chunk_offset_ = 0;
+            }
             continue;
         }
 
+        const std::uint64_t new_tail = start_chunk_off + payload.size();
         ChunkState final_state = ChunkState::kOpen;
-        if (opts_.freeze_on_commit) {
-            auto frz = chunks_.FreezeChunkAsync(ch.chunk_id, payload.size()).get();
+        if (opts_.pack_writes_in_open_chunk) {
+            auto synced = engine_.chunks_.SyncChunkAsync(ch.chunk_id, new_tail).get();
+            if (!synced) {
+                last_err = synced.status();
+                active_chunk_.reset();
+                active_chunk_offset_ = 0;
+                continue;
+            }
+            active_chunk_ = ch;
+            active_chunk_offset_ = new_tail;
+            if (active_chunk_offset_ >= active_chunk_->capacity) {
+                auto frz = engine_.chunks_.FreezeChunkAsync(ch.chunk_id, new_tail).get();
+                if (frz) {
+                    final_state = ChunkState::kFrozen;
+                }
+                active_chunk_.reset();
+                active_chunk_offset_ = 0;
+            }
+        } else if (engine_.opts_.freeze_on_commit) {
+            auto frz = engine_.chunks_.FreezeChunkAsync(ch.chunk_id, new_tail).get();
             if (!frz) {
                 last_err = frz.status();
-                (void)chunks_.DeleteBlob(ch.blob_seq_id);
                 continue;
             }
             final_state = ChunkState::kFrozen;
         } else {
-            auto synced = chunks_.SyncChunkAsync(ch.chunk_id, payload.size()).get();
+            auto synced = engine_.chunks_.SyncChunkAsync(ch.chunk_id, new_tail).get();
             if (!synced) {
                 last_err = synced.status();
-                (void)chunks_.DeleteBlob(ch.blob_seq_id);
                 continue;
             }
         }
@@ -89,12 +223,12 @@ Result<Extent> FileDataEngine::WriteSlotToNewChunk(Ino ino,
             .length = payload.size(),
             .commit_gen = 0,
             .chunk_id = ch.chunk_id,
-            .chunk_offset = 0,
+            .chunk_offset = start_chunk_off,
             .blob_seq_id = ch.blob_seq_id,
             .space_id = ch.space_id,
             .state = final_state,
             .crc32c = 0,
-            .packed = false,
+            .packed = opts_.pack_writes_in_open_chunk,
             .is_hole = false,
             .logical_chunk_idx = file_offset / kLogicalChunkSize,
         };
@@ -102,14 +236,17 @@ Result<Extent> FileDataEngine::WriteSlotToNewChunk(Ino ino,
     return last_err;
 }
 
-Result<std::size_t> FileDataEngine::Write(Ino ino,
-                                          std::uint64_t offset,
-                                          std::span<const std::byte> data,
-                                          WriteOptions wopts) {
+Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
+                                            std::span<const std::byte> data,
+                                            Gen detached_commit_gen) {
+    if (closed_) {
+        return Status::Error(ErrorCode::kInvalidArgument, "write session is already closed");
+    }
     if (data.empty()) {
         return std::size_t{0};
     }
-    auto attr_res = meta_.GetAttr(ino);
+
+    auto attr_res = engine_.meta_.GetAttr(ino_);
     if (!attr_res) return attr_res.status();
     const InodeAttr& attr = attr_res.value();
     if (attr.type != FileType::kRegular) {
@@ -119,51 +256,48 @@ Result<std::size_t> FileDataEngine::Write(Ino ino,
     const std::uint64_t end_off = offset + data.size();
     const std::uint64_t new_size = std::max(attr.size, end_off);
 
-    // State 1: Whole-file Inline fast path (never mixed with Chunk storage).
-    if (wopts.detached_commit_gen == 0 &&
+    // Layer 0 (0 Blob): Whole-file Inline fast path (never mixed with Chunk storage).
+    if (detached_commit_gen == 0 &&
         attr.layout_type == LayoutType::kInline &&
-        PflLayoutEngine::ShouldUseWholeFileInline(new_size, opts_.inline_max_bytes)) {
-        auto existing = meta_.GetInline(ino);
+        PflLayoutEngine::ShouldUseWholeFileInline(new_size, engine_.opts_.inline_max_bytes)) {
+        auto existing = engine_.meta_.GetInline(ino_);
         if (!existing) return existing.status();
         std::string buf = std::move(existing.value());
         if (buf.size() < new_size) {
             buf.resize(static_cast<std::size_t>(new_size), '\0');
         }
         std::memcpy(buf.data() + offset, data.data(), data.size());
-        if (auto st = meta_.PutInline(ino, buf); !st) return st;
+        if (auto st = engine_.meta_.PutInline(ino_, buf); !st) return st;
         return data.size();
     }
 
-    // Promotion path: existing inline file outgrew inline_max_bytes -> promote whole file
-    // out to Chunk storage and atomically delete ino:<ino>/inline!
+    // Atomic whole-file promotion out of Inline into this session's Segment Blob.
     if (attr.layout_type == LayoutType::kInline && attr.size > 0) {
-        auto existing = meta_.GetInline(ino);
+        auto existing = engine_.meta_.GetInline(ino_);
         if (!existing) return existing.status();
         const std::string& old_bytes = existing.value();
         if (!old_bytes.empty()) {
-            // Merge old inline bytes with new write if contiguous/overlapping inside slot 0,
-            // otherwise write old inline data into slot 0 first and promote.
             if (end_off <= kLogicalChunkSize) {
                 std::vector<std::byte> merged(static_cast<std::size_t>(new_size), std::byte{0});
                 std::memcpy(merged.data(), old_bytes.data(), old_bytes.size());
                 std::memcpy(merged.data() + offset, data.data(), data.size());
-                auto ext_res = WriteSlotToNewChunk(ino, 0, merged, wopts.tier);
+                auto ext_res = WriteSlotPayload(0, merged);
                 if (!ext_res) return ext_res.status();
-                auto prom = meta_.PromoteInlineToExtent(ino, std::move(ext_res.value()), new_size);
+                auto prom = engine_.meta_.PromoteInlineToExtent(ino_, std::move(ext_res.value()), new_size);
                 if (!prom) return prom.status();
                 return data.size();
             } else {
                 std::span<const std::byte> old_span(
                     reinterpret_cast<const std::byte*>(old_bytes.data()), old_bytes.size());
-                auto old_ext = WriteSlotToNewChunk(ino, 0, old_span, wopts.tier);
+                auto old_ext = WriteSlotPayload(0, old_span);
                 if (!old_ext) return old_ext.status();
-                auto prom = meta_.PromoteInlineToExtent(ino, std::move(old_ext.value()), attr.size);
+                auto prom = engine_.meta_.PromoteInlineToExtent(ino_, std::move(old_ext.value()), attr.size);
                 if (!prom) return prom.status();
             }
         }
     }
 
-    // State 2: Fixed 64 MiB logical chunk slots. Split write along slot boundaries.
+    // Layer 1 (1:W File-Writer Segment Blob): Split write along fixed 64 MiB logical chunk slots.
     std::vector<Extent> committed_extents;
     std::uint64_t cur_off = offset;
     std::size_t data_pos = 0;
@@ -173,27 +307,87 @@ Result<std::size_t> FileDataEngine::Write(Ino ino,
         const std::size_t take = static_cast<std::size_t>(
             std::min<std::uint64_t>(data.size() - data_pos, slot_end - cur_off));
 
-        auto ext_res = WriteSlotToNewChunk(ino, cur_off, data.subspan(data_pos, take), wopts.tier);
+        auto ext_res = WriteSlotPayload(cur_off, data.subspan(data_pos, take));
         if (!ext_res) return ext_res.status();
         committed_extents.push_back(std::move(ext_res.value()));
         cur_off += take;
         data_pos += take;
     }
 
-    if (wopts.detached_commit_gen != 0) {
-        // N-to-1 parallel checkpoint mode: write each slot extent without contending on attr CAS.
-        Gen g = wopts.detached_commit_gen;
+    if (detached_commit_gen != 0) {
+        Gen g = detached_commit_gen;
         for (auto& ext : committed_extents) {
-            if (auto st = meta_.CommitExtentDetached(ino, std::move(ext), g++); !st) {
+            if (auto st = engine_.meta_.CommitExtentDetached(ino_, std::move(ext), g++); !st) {
                 return st;
             }
         }
         return data.size();
     }
 
-    auto batch = meta_.CommitExtentsBatch(ino, std::move(committed_extents), new_size);
+    auto batch = engine_.meta_.CommitExtentsBatch(ino_, std::move(committed_extents), new_size);
     if (!batch) return batch.status();
     return data.size();
+}
+
+Result<std::size_t> FileWriteSession::WriteString(std::uint64_t offset,
+                                                  std::string_view data,
+                                                  Gen detached_commit_gen) {
+    return Write(offset,
+                 std::span<const std::byte>(reinterpret_cast<const std::byte*>(data.data()), data.size()),
+                 detached_commit_gen);
+}
+
+Status FileWriteSession::Flush() {
+    if (active_chunk_.has_value() && active_chunk_offset_ > 0) {
+        auto frz = engine_.chunks_.FreezeChunkAsync(active_chunk_->chunk_id, active_chunk_offset_).get();
+        active_chunk_.reset();
+        active_chunk_offset_ = 0;
+        if (!frz) return frz.status();
+    }
+    return Status::Ok();
+}
+
+Status FileWriteSession::Close() {
+    if (closed_) return Status::Ok();
+    Status flush_st = Flush();
+    closed_ = true;
+    ready_chunks_.clear();
+    if (blob_seq_id_ != 0) {
+        Status seal_st = engine_.meta_.SealSegment(ino_, blob_seq_id_, allocated_chunks_);
+        if (!flush_st) return flush_st;
+        // Ignore kNotFound if inode was already unlinked and reclaimed.
+        if (!seal_st && seal_st.code() != ErrorCode::kNotFound) return seal_st;
+    }
+    return flush_st;
+}
+
+FileDataEngine::FileDataEngine(meta::MetaEngine& meta,
+                               backend::IChunkEngine& chunks,
+                               IBufferPool& pool,
+                               FileDataOptions opts)
+    : meta_(meta), chunks_(chunks), pool_(pool), opts_(opts) {}
+
+std::unique_ptr<FileWriteSession> FileDataEngine::OpenWriteSession(Ino ino,
+                                                                   std::string session_id,
+                                                                   WriteSessionOptions opts) {
+    return std::make_unique<FileWriteSession>(*this, ino, std::move(session_id), opts);
+}
+
+Result<std::size_t> FileDataEngine::Write(Ino ino,
+                                          std::uint64_t offset,
+                                          std::span<const std::byte> data,
+                                          WriteOptions wopts) {
+    WriteSessionOptions sopts;
+    sopts.tier = wopts.tier;
+    sopts.preallocate_chunks = std::max<std::uint32_t>(
+        1U, static_cast<std::uint32_t>(opts_.max_chunk_roll_retries + 1));
+    const std::string sid = "oneshot-" + std::to_string(NextOpSeq());
+    auto session = OpenWriteSession(ino, sid, sopts);
+    auto wr = session->Write(offset, data, wopts.detached_commit_gen);
+    Status close_st = session->Close();
+    if (!wr) return wr.status();
+    if (!close_st) return close_st;
+    return wr;
 }
 
 Result<std::size_t> FileDataEngine::WriteString(Ino ino,

@@ -121,7 +121,20 @@ flowchart TD
 
 - **N-to-1 千卡并行写零 CAS 热点**：单写者走 `CommitExtentsBatch` 批量提交；千卡共享文件 Checkpoint 走 `CommitExtentDetached`（各 Rank 直接向各自 64 MiB 槽写入 Extent，零 `attr` CAS 争用），Barrier 处调用一次 `FlushBarrier` (`AdvanceFileSize`) 推进文件大小。
 
-### 4.2 顺序写 / 并行写热路径与随机写支持
+### 4.2 FFS 文件与 FStore Blob 的分层映射（适配单写者 Blob Lease）
+
+FStore 底座要求所有 Chunk 必须归属某个 Blob（`seq_id`）、每个 Blob 具备单写者 Lease 与顺序 `next_cursor` 分配、且物理回收以整 Blob（`DeleteBlob(seq_id)`）为单位。FFS 据此建立三层「文件 ↔ Blob」映射：
+
+| 文件尺寸 / 写入场景 | 文件 ↔ Blob 映射 | Blob Lease 锁范围 | 回收与演进特性 |
+| :--- | :--- | :--- | :--- |
+| **≤ 4 KiB 极小文件** | **0 Blob**（`ino:<ino>/inline`） | 无 Blob | 零 FMeta Blob 记录开销，1 RTT 读写 |
+| **> 4 KiB 大文件 / 并行写主路径** | **1:W File-Writer Segment Blob**（`ino:<ino>/seg/<blob_seq_id>`） | **仅锁本写者独占的 Segment Blob**（无跨写者 Blob 锁） | 单写者写 100 GiB 自然退化为 **1:1（仅 1 个 Blob）**，通过 `AllocateMoreChunks(seq_id, batch)` 批量续领 Chunk；N-to-1 千卡并行写各自建独立 Segment Blob，零 Lease 冲突；删文件直接按 `seg/*` 逐个 `DeleteBlob`，零跨文件 GC |
+| **4 KiB ~ 4 MiB 小文件池（可选）** | **M:1 Client Pack Blob**（`Small-Pack Space`） | 仅锁本节点 `ffsd` 打包通道 | 避免百万小文件撑爆 FMeta Blob 表；由后台 GC 搬迁存活小文件后整 Blob 回收 |
+
+- **崩溃防泄漏**：`FileWriteSession` 新建 Segment Blob 前先在 `ino:<ino>/seg_intent/<blob_name>` 落 Intent（绑定 `session_id` / `lease_id`），`CreateBlob` 成功后原子转为 `seg/<blob_seq_id>` 并清除 Intent；写者关闭时标记 `SEALED`。
+- **防误删约束**：`Truncate` 缩小文件时仅当某 `blob_seq_id` **不再被任何存活 `ext/*` 引用且非 `ACTIVE` Segment** 才允许投递 `gc/blob`，避免误删共享同一 Segment Blob 的前部逻辑槽数据。
+
+### 4.3 顺序写 / 并行写热路径与随机写支持
 
 - **顺序写 / AI Checkpoint / N-to-1 并行写**：
   - 批量 `CreateBlob(preallocate_chunks)` 一次性分配 Stripe 所需 Chunk；

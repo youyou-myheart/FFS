@@ -148,18 +148,66 @@ struct AllocatedChunk {
     std::uint64_t capacity = 0;
 };
 
+struct CreatedBlob {
+    std::uint64_t blob_seq_id = 0;
+    SpaceId space_id = 0;
+    std::vector<AllocatedChunk> chunks;
+};
+
 struct ChunkReadResult {
     BufferHandle data;
     ChunkState state = ChunkState::kOpen;
 };
 
 // Bulk data contract (mirrors FStore SpaceClient / SpaceChunk + future RDMA/SPDK/EC).
+// Aligns strictly with FStore's Blob model: every Chunk belongs to a single-writer Blob
+// created via CreateBlob and extended sequentially via AllocateMoreChunks(blob_seq_id).
 class IChunkEngine {
 public:
     virtual ~IChunkEngine() = default;
 
     virtual std::uint64_t Capabilities() const noexcept = 0;
 
+    // Two-phase FStore Blob allocation primitives:
+    //   1. CreateBlob: creates a named single-writer Blob and preallocates initial chunks.
+    //   2. AllocateMoreChunks: extends an existing Blob sequentially without creating new Blobs.
+    virtual Result<CreatedBlob> CreateBlob(SpaceTier tier,
+                                           std::string_view blob_name,
+                                           std::uint32_t preallocate_chunks,
+                                           std::string_view request_id) {
+        auto chunks = AllocateChunks(tier, blob_name, preallocate_chunks, request_id);
+        if (!chunks) return chunks.status();
+        if (chunks.value().empty()) {
+            return Status::Error(ErrorCode::kIoError, "backend created blob with 0 chunks");
+        }
+        return CreatedBlob{
+            .blob_seq_id = chunks.value()[0].blob_seq_id,
+            .space_id = chunks.value()[0].space_id,
+            .chunks = std::move(chunks.value()),
+        };
+    }
+
+    virtual Result<std::vector<AllocatedChunk>> AllocateMoreChunks(
+        std::uint64_t blob_seq_id,
+        std::uint32_t count,
+        std::string_view request_id) {
+        (void)blob_seq_id;
+        (void)count;
+        (void)request_id;
+        return Status::Error(ErrorCode::kNotSupported,
+                             "backend does not support AllocateMoreChunks on existing blob");
+    }
+
+    virtual Result<std::optional<std::uint64_t>> LookupBlobByName(
+        SpaceTier tier,
+        std::string_view blob_name) {
+        (void)tier;
+        (void)blob_name;
+        return Status::Error(ErrorCode::kNotSupported,
+                             "backend does not support LookupBlobByName");
+    }
+
+    // Convenience helper (mirrors SpaceClient::allocate_chunks(count) -> CreateBlob).
     virtual Result<std::vector<AllocatedChunk>> AllocateChunks(
         SpaceTier tier,
         std::string_view blob_name,
@@ -200,6 +248,20 @@ public:
     virtual Status DeleteBlob(std::uint64_t blob_seq_id) = 0;
 
     // Async primary entry points enabling concurrent striped chunk pipelines & USRBIO.
+    virtual AsyncTask<Result<CreatedBlob>> CreateBlobAsync(SpaceTier tier,
+                                                           std::string blob_name,
+                                                           std::uint32_t preallocate_chunks,
+                                                           std::string request_id) {
+        return AsyncTask<Result<CreatedBlob>>::Ready(
+            CreateBlob(tier, blob_name, preallocate_chunks, request_id));
+    }
+    virtual AsyncTask<Result<std::vector<AllocatedChunk>>> AllocateMoreChunksAsync(
+        std::uint64_t blob_seq_id,
+        std::uint32_t count,
+        std::string request_id) {
+        return AsyncTask<Result<std::vector<AllocatedChunk>>>::Ready(
+            AllocateMoreChunks(blob_seq_id, count, request_id));
+    }
     virtual AsyncTask<Result<std::vector<AllocatedChunk>>> AllocateChunksAsync(
         SpaceTier tier,
         std::string blob_name,

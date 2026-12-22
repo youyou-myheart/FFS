@@ -142,6 +142,33 @@ struct Extent {
     std::uint64_t logical_chunk_idx = 0; // file_offset / kLogicalChunkSize
 };
 
+enum class SegmentState : std::uint8_t {
+    kActive = 0,   // Owned exclusively by one writer session holding FStore Blob lease
+    kSealed = 1,   // Writer closed/rolled; no further chunks will be allocated
+    kRetired = 2,  // Unreferenced; queued for DeleteBlob physical GC
+};
+
+struct FileSegment {
+    std::uint64_t blob_seq_id = 0;
+    SpaceId space_id = 0;
+    SpaceTier tier = SpaceTier::kHotReplica;
+    std::string blob_name;
+    std::string owner_session_id;
+    LeaseId lease_id = 0;
+    std::uint64_t allocated_chunks = 0;
+    SegmentState state = SegmentState::kActive;
+    std::uint64_t created_at_ns = 0;
+    std::uint64_t sealed_at_ns = 0;
+};
+
+struct SegmentIntent {
+    std::string blob_name;
+    SpaceTier tier = SpaceTier::kHotReplica;
+    std::string owner_session_id;
+    LeaseId lease_id = 0;
+    std::uint64_t created_at_ns = 0;
+};
+
 enum class CrossTxnState : std::uint8_t {
     kPreparing = 0,
     kCommitted = 1,

@@ -56,6 +56,23 @@ std::uint64_t FStoreChunkAdapter::Capabilities() const noexcept {
     return caps;
 }
 
+Result<CreatedBlob> FStoreChunkAdapter::CreateBlob(SpaceTier,
+                                                   std::string_view,
+                                                   std::uint32_t,
+                                                   std::string_view) {
+    return NotLinkedStatus();
+}
+
+Result<std::vector<AllocatedChunk>> FStoreChunkAdapter::AllocateMoreChunks(
+    std::uint64_t, std::uint32_t, std::string_view) {
+    return NotLinkedStatus();
+}
+
+Result<std::optional<std::uint64_t>> FStoreChunkAdapter::LookupBlobByName(
+    SpaceTier, std::string_view) {
+    return NotLinkedStatus();
+}
+
 Result<std::vector<AllocatedChunk>> FStoreChunkAdapter::AllocateChunks(
     SpaceTier, std::string_view, std::uint32_t, std::string_view) {
     return NotLinkedStatus();

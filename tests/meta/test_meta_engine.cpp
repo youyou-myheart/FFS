@@ -79,7 +79,8 @@ void TestTruncateShrinkThenExtendAndPunchHole() {
 
     auto file = meta.Create(ffsys::kRootIno, "tensor.bin").value();
 
-    // Commit a 128 MiB extent spanning slot 0 [0,64M) and slot 1 [64M,128M).
+    // Commit a 128 MiB extent spanning slot 0 [0,64M) and slot 1 [64M,128M) under shared blob 501,
+    // plus a tail-only extent in slot 1 [64M, 128M) under dedicated blob 502.
     ffsys::Extent big{
         .file_offset = 0,
         .length = 128 * kMiB,
@@ -90,6 +91,16 @@ void TestTruncateShrinkThenExtendAndPunchHole() {
         .state = ffsys::ChunkState::kFrozen,
     };
     unit::check(meta.CommitExtent(file.ino, big, 128 * kMiB).ok(), "commit 128MiB extent");
+    ffsys::Extent tail_only{
+        .file_offset = 64 * kMiB,
+        .length = 64 * kMiB,
+        .chunk_id = "chunk-02",
+        .chunk_offset = 0,
+        .blob_seq_id = 502,
+        .space_id = 1,
+        .state = ffsys::ChunkState::kFrozen,
+    };
+    unit::check(meta.CommitExtent(file.ino, tail_only, 128 * kMiB).ok(), "commit slot-1-only extent");
 
     // Shrink to 1 MiB, then extend back to 128 MiB.
     unit::check(meta.Truncate(file.ino, 1 * kMiB).ok(), "truncate shrink to 1MiB");
@@ -106,10 +117,14 @@ void TestTruncateShrinkThenExtendAndPunchHole() {
     unit::check(segs[1].is_hole && segs[1].file_offset == 1 * kMiB && segs[1].length == 127 * kMiB,
                 "[1M,128M) must be zero hole - truncated data must never resurrect!");
 
-    // Slot 1's deleted extent must have enqueued blob_seq_id 501 for GC.
+    // Shared Segment Blob 501 is STILL referenced by slot 0 [0,1M) so MUST NOT be GC'd,
+    // whereas tail-only Blob 502 has 0 live references and MUST be enqueued for DeleteBlob GC.
     auto gcs = meta.ListPendingBlobGcs();
-    unit::check(gcs.ok() && std::find(gcs.value().begin(), gcs.value().end(), 501ULL) != gcs.value().end(),
-                "truncated tail blob must be enqueued for GC");
+    unit::check(gcs.ok(), "list pending blob gcs");
+    unit::check(std::find(gcs.value().begin(), gcs.value().end(), 501ULL) == gcs.value().end(),
+                "shared blob 501 still referenced by slot 0 must NOT be GC'd");
+    unit::check(std::find(gcs.value().begin(), gcs.value().end(), 502ULL) != gcs.value().end(),
+                "unreferenced tail-only blob 502 must be enqueued for GC");
 
     // PunchHole in [256 KiB, 512 KiB) inside remaining [0, 1 MiB) data.
     unit::check(meta.PunchHole(file.ino, 256 * 1024, 256 * 1024).ok(), "punch hole");

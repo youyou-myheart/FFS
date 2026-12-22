@@ -133,6 +133,20 @@ struct MetaKeys {
         return "ext/" + EncodeBe64Hex(logical_chunk_idx) + "/" + EncodeBe64Hex(commit_gen);
     }
 
+    // 1:W File-Writer Segment Blobs & crash-recovery intents under ino:<ino>.
+    static std::string SegmentPrefix() { return "seg/"; }
+    static std::string Segment(std::uint64_t blob_seq_id) {
+        return "seg/" + EncodeBe64Hex(blob_seq_id);
+    }
+    static std::string SegmentIntentPrefix() { return "seg_intent/"; }
+    static std::string SegmentIntent(std::string_view blob_name) {
+        std::string key;
+        key.reserve(11 + blob_name.size());
+        key.append("seg_intent/");
+        key.append(blob_name);
+        return key;
+    }
+
     static std::string XattrPrefix() { return "x/"; }
     static std::string Xattr(std::string_view name) {
         std::string key;

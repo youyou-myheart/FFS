@@ -55,6 +55,17 @@ public:
     ~FStoreChunkAdapter() override;
 
     std::uint64_t Capabilities() const noexcept override;
+    Result<CreatedBlob> CreateBlob(SpaceTier tier,
+                                   std::string_view blob_name,
+                                   std::uint32_t preallocate_chunks,
+                                   std::string_view request_id) override;
+    Result<std::vector<AllocatedChunk>> AllocateMoreChunks(
+        std::uint64_t blob_seq_id,
+        std::uint32_t count,
+        std::string_view request_id) override;
+    Result<std::optional<std::uint64_t>> LookupBlobByName(
+        SpaceTier tier,
+        std::string_view blob_name) override;
     Result<std::vector<AllocatedChunk>> AllocateChunks(
         SpaceTier tier,
         std::string_view blob_name,

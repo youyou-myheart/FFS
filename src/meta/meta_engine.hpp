@@ -85,8 +85,20 @@ public:
     std::uint64_t DirCacheMisses() const noexcept { return dir_cache_misses_.load(std::memory_order_relaxed); }
     void InvalidateDirCache(Ino dir_ino);
 
-    // Inspection helpers for GC worker & verification tests.
+    // 1:W File-Writer Segment Blob lifecycle under ino:<ino> (seg/* & seg_intent/*).
+    Status RecordSegmentIntent(Ino ino, const SegmentIntent& intent);
+    Status ClearSegmentIntent(Ino ino, std::string_view blob_name);
+    Status RegisterSegment(Ino ino, const FileSegment& segment);
+    Status SealSegment(Ino ino, std::uint64_t blob_seq_id, std::uint64_t allocated_chunks);
+    Result<std::vector<FileSegment>> ListSegments(Ino ino);
+    Result<std::vector<SegmentIntent>> ListSegmentIntents(Ino ino);
+    // Crash recovery & safe space reclamation for abandoned/unreferenced Segment Blobs.
+    Result<std::size_t> RecoverAbandonedSegmentIntents(Ino ino, backend::IChunkEngine& chunks);
+    Result<std::size_t> ReclaimUnreferencedSealedSegments(Ino ino);
+
+    // Inspection & execution helpers for GC worker & verification tests.
     Result<std::vector<std::uint64_t>> ListPendingBlobGcs();
+    Result<std::size_t> DrainPendingBlobGcs(backend::IChunkEngine& chunks);
     Result<std::vector<Ino>> ListPendingOrphanGcs();
 
     // Test hook: allows deterministic crash-recovery testing by simulating client crash
