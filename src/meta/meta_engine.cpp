@@ -244,6 +244,104 @@ bool DecodeSegmentIntent(std::string_view raw, SegmentIntent& i) {
     return true;
 }
 
+std::string EncodePosixLocks(const std::vector<PosixLock>& locks) {
+    std::string out;
+    AppendU32(out, kCodecVersion);
+    AppendU32(out, static_cast<std::uint32_t>(locks.size()));
+    for (const auto& lk : locks) {
+        AppendStr(out, lk.owner_id);
+        AppendStr(out, lk.session_id);
+        AppendU64(out, lk.lease_id);
+        AppendU64(out, lk.pid);
+        AppendU8(out, static_cast<std::uint8_t>(lk.type));
+        AppendU64(out, lk.start);
+        AppendU64(out, lk.end);
+    }
+    return out;
+}
+
+bool DecodePosixLocks(std::string_view raw, std::vector<PosixLock>& locks) {
+    Reader r(raw);
+    std::uint32_t ver = 0, count = 0;
+    if (!r.ReadU32(ver) || ver != kCodecVersion || !r.ReadU32(count)) return false;
+    locks.clear();
+    locks.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        PosixLock lk;
+        std::uint8_t t = 0;
+        if (!r.ReadStr(lk.owner_id) || !r.ReadStr(lk.session_id) || !r.ReadU64(lk.lease_id) ||
+            !r.ReadU64(lk.pid) || !r.ReadU8(t) || !r.ReadU64(lk.start) || !r.ReadU64(lk.end)) {
+            return false;
+        }
+        lk.type = static_cast<PosixLockType>(t);
+        locks.push_back(std::move(lk));
+    }
+    return true;
+}
+
+std::string EncodeCapsState(const CapsState& cs) {
+    std::string out;
+    AppendU32(out, kCodecVersion);
+    AppendU64(out, cs.epoch);
+    AppendU32(out, static_cast<std::uint32_t>(cs.holders.size()));
+    for (const auto& h : cs.holders) {
+        AppendStr(out, h.session_id);
+        AppendU64(out, h.lease_id);
+        AppendU64(out, h.lease_generation);
+        AppendU32(out, h.cap_mask);
+        AppendU64(out, h.granted_at_ns);
+    }
+    return out;
+}
+
+bool DecodeCapsState(std::string_view raw, CapsState& cs) {
+    Reader r(raw);
+    std::uint32_t ver = 0, count = 0;
+    if (!r.ReadU32(ver) || ver != kCodecVersion || !r.ReadU64(cs.epoch) || !r.ReadU32(count)) {
+        return false;
+    }
+    cs.holders.clear();
+    cs.holders.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        CapHolder h;
+        if (!r.ReadStr(h.session_id) || !r.ReadU64(h.lease_id) ||
+            !r.ReadU64(h.lease_generation) || !r.ReadU32(h.cap_mask) ||
+            !r.ReadU64(h.granted_at_ns)) {
+            return false;
+        }
+        cs.holders.push_back(std::move(h));
+    }
+    return true;
+}
+
+bool LocksOverlap(const PosixLock& a, const PosixLock& b) noexcept {
+    return a.start <= b.end && b.start <= a.end;
+}
+
+bool LocksConflict(const PosixLock& existing, const PosixLock& requested) noexcept {
+    if (existing.owner_id == requested.owner_id) return false;
+    if (!LocksOverlap(existing, requested)) return false;
+    return existing.type == PosixLockType::kWrite || requested.type == PosixLockType::kWrite;
+}
+
+bool CapsConflict(std::uint32_t existing_mask, std::uint32_t requested_mask) noexcept {
+    if ((requested_mask & kCapStatWrite) && (existing_mask & (kCapStatRead | kCapStatWrite))) {
+        return true;
+    }
+    if ((existing_mask & kCapStatWrite) && (requested_mask & (kCapStatRead | kCapStatWrite))) {
+        return true;
+    }
+    if ((requested_mask & kCapDataWrite) &&
+        (existing_mask & (kCapDataRead | kCapDataWrite | kCapImmutable))) {
+        return true;
+    }
+    if ((existing_mask & kCapDataWrite) &&
+        (requested_mask & (kCapDataRead | kCapDataWrite | kCapImmutable))) {
+        return true;
+    }
+    return false;
+}
+
 std::string EncodeExtent(const Extent& e) {
     std::string out;
     AppendU32(out, kCodecVersion);
@@ -739,12 +837,16 @@ void MetaEngine::InvalidateDirCache(Ino dir_ino) {
     dir_shard_cache_.erase(dir_ino);
 }
 
-Result<std::uint32_t> MetaEngine::ResolveDirShardCount(Ino dir_ino) {
+Result<MetaEngine::DirRoutingInfo> MetaEngine::ResolveDirRouting(Ino dir_ino) {
     {
         std::lock_guard<std::mutex> lock(dir_cache_mu_);
         if (auto it = dir_shard_cache_.find(dir_ino); it != dir_shard_cache_.end()) {
             dir_cache_hits_.fetch_add(1, std::memory_order_relaxed);
-            return it->second;
+            return DirRoutingInfo{
+                .shard_count = it->second,
+                .state = DirShardState::kStable,
+                .splitting_to = 0,
+            };
         }
     }
     dir_cache_misses_.fetch_add(1, std::memory_order_relaxed);
@@ -753,29 +855,59 @@ Result<std::uint32_t> MetaEngine::ResolveDirShardCount(Ino dir_ino) {
     if (attr.value().type != FileType::kDirectory) {
         return Status::Error(ErrorCode::kNotDirectory, "parent is not a directory");
     }
-    const std::uint32_t count = std::max<std::uint32_t>(1U, attr.value().dir_shard_count);
-    CacheDirShardCount(dir_ino, count);
-    return count;
+    DirRoutingInfo info{
+        .shard_count = std::max<std::uint32_t>(1U, attr.value().dir_shard_count),
+        .state = attr.value().dir_shard_state,
+        .splitting_to = attr.value().dir_splitting_to,
+    };
+    if (info.state == DirShardState::kStable) {
+        CacheDirShardCount(dir_ino, info.shard_count);
+    }
+    return info;
+}
+
+Result<std::uint32_t> MetaEngine::ResolveDirShardCount(Ino dir_ino) {
+    auto routing = ResolveDirRouting(dir_ino);
+    if (!routing) return routing.status();
+    return routing.value().WriteShardCount();
 }
 
 Result<Dentry> MetaEngine::Lookup(Ino parent_ino, std::string_view name) {
     if (!ValidName(name)) {
         return Status::Error(ErrorCode::kInvalidArgument, "invalid entry name");
     }
-    auto shard_count = ResolveDirShardCount(parent_ino);
-    if (!shard_count) return shard_count.status();
+    auto routing_res = ResolveDirRouting(parent_ino);
+    if (!routing_res) return routing_res.status();
+    const auto& routing = routing_res.value();
 
-    const std::uint32_t bucket = DirBucketFor(name, shard_count.value());
-    auto res = store_.Get(RouteKeys::Dir(parent_ino, bucket), MetaKeys::Dentry(name));
+    const std::uint32_t primary_bucket = DirBucketFor(name, routing.WriteShardCount());
+    auto res = store_.Get(RouteKeys::Dir(parent_ino, primary_bucket), MetaKeys::Dentry(name));
     if (!res) return res.status();
-    if (!res.value().value.has_value()) {
-        return Status::Error(ErrorCode::kNotFound, "dentry not found");
+    if (res.value().value.has_value()) {
+        Dentry d;
+        if (!DecodeDentry(name, *res.value().value, d)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt dentry");
+        }
+        return d;
     }
-    Dentry d;
-    if (!DecodeDentry(name, *res.value().value, d)) {
-        return Status::Error(ErrorCode::kIoError, "corrupt dentry");
+
+    // Dual-lookup fallback during online directory splitting.
+    if (routing.state == DirShardState::kSplitting) {
+        const std::uint32_t old_bucket = DirBucketFor(name, routing.shard_count);
+        if (old_bucket != primary_bucket) {
+            auto old_res =
+                store_.Get(RouteKeys::Dir(parent_ino, old_bucket), MetaKeys::Dentry(name));
+            if (!old_res) return old_res.status();
+            if (old_res.value().value.has_value()) {
+                Dentry d;
+                if (!DecodeDentry(name, *old_res.value().value, d)) {
+                    return Status::Error(ErrorCode::kIoError, "corrupt dentry");
+                }
+                return d;
+            }
+        }
     }
-    return d;
+    return Status::Error(ErrorCode::kNotFound, "dentry not found");
 }
 
 Result<std::vector<Dentry>> MetaEngine::Readdir(Ino dir_ino) {
@@ -786,7 +918,12 @@ Result<std::vector<Dentry>> MetaEngine::Readdir(Ino dir_ino) {
     }
 
     std::vector<Dentry> entries;
-    const std::uint32_t buckets = std::max<std::uint32_t>(1U, dir_attr.value().dir_shard_count);
+    std::unordered_set<std::string> seen;
+    const std::uint32_t buckets =
+        (dir_attr.value().dir_shard_state == DirShardState::kSplitting &&
+         dir_attr.value().dir_splitting_to > dir_attr.value().dir_shard_count)
+            ? dir_attr.value().dir_splitting_to
+            : std::max<std::uint32_t>(1U, dir_attr.value().dir_shard_count);
     for (std::uint32_t b = 0; b < buckets; ++b) {
         std::optional<std::string> cursor;
         while (true) {
@@ -805,7 +942,9 @@ Result<std::vector<Dentry>> MetaEngine::Readdir(Ino dir_ino) {
                 if (!DecodeDentry(entry_name, kv.value, d)) {
                     return Status::Error(ErrorCode::kIoError, "corrupt dentry in readdir");
                 }
-                entries.push_back(std::move(d));
+                if (seen.insert(d.name).second) {
+                    entries.push_back(std::move(d));
+                }
             }
             if (!page.value().next_after_key.has_value()) break;
             cursor = page.value().next_after_key;
@@ -823,10 +962,23 @@ Status MetaEngine::CreateInodeAndDentry(Ino parent_ino,
     if (!ValidName(name)) {
         return Status::Error(ErrorCode::kInvalidArgument, "invalid entry name");
     }
-    auto shard_count = ResolveDirShardCount(parent_ino);
-    if (!shard_count) return shard_count.status();
+    auto routing_res = ResolveDirRouting(parent_ino);
+    if (!routing_res) return routing_res.status();
+    const auto& routing = routing_res.value();
 
-    const std::uint32_t bucket = DirBucketFor(name, shard_count.value());
+    const std::uint32_t bucket = DirBucketFor(name, routing.WriteShardCount());
+    // During SPLITTING, prevent creating a duplicate name that still resides in the old bucket.
+    if (routing.state == DirShardState::kSplitting) {
+        const std::uint32_t old_bucket = DirBucketFor(name, routing.shard_count);
+        if (old_bucket != bucket) {
+            auto old_chk =
+                store_.Get(RouteKeys::Dir(parent_ino, old_bucket), MetaKeys::Dentry(name));
+            if (!old_chk) return old_chk.status();
+            if (old_chk.value().value.has_value()) {
+                return Status::Error(ErrorCode::kAlreadyExists, "dentry already exists");
+            }
+        }
+    }
     auto parent_meta_res = GetDirBucketMeta(parent_ino, bucket);
     if (!parent_meta_res) return parent_meta_res.status();
     const auto [parent_meta, parent_meta_raw] = parent_meta_res.value();
@@ -1117,7 +1269,7 @@ Status MetaEngine::ReclaimInode(Ino ino) {
     del_core.request_id = NextRequestId("reclaim-ino");
     for (const std::string& k : {MetaKeys::InodeAttr(), MetaKeys::InlineData(),
                                  MetaKeys::SymlinkTarget(), MetaKeys::OrphanMark(),
-                                 MetaKeys::Caps()}) {
+                                 MetaKeys::Caps(), MetaKeys::PosixLockTable()}) {
         del_core.mutations.push_back(backend::KvMutation{
             .op = backend::KvMutation::Op::kDelete,
             .key = k,
@@ -1375,12 +1527,27 @@ Status MetaEngine::Unlink(Ino parent_ino, std::string_view name) {
     if (parent.value().type != FileType::kDirectory) {
         return Status::Error(ErrorCode::kNotDirectory, "parent is not a directory");
     }
-    const std::uint32_t bucket = DirBucketFor(name, parent.value().dir_shard_count);
-    const std::string route = RouteKeys::Dir(parent_ino, bucket);
+    const std::uint32_t write_shards =
+        (parent.value().dir_shard_state == DirShardState::kSplitting &&
+         parent.value().dir_splitting_to > parent.value().dir_shard_count)
+            ? parent.value().dir_splitting_to
+            : std::max<std::uint32_t>(1U, parent.value().dir_shard_count);
+    std::uint32_t bucket = DirBucketFor(name, write_shards);
+    std::string route = RouteKeys::Dir(parent_ino, bucket);
     const std::string key = MetaKeys::Dentry(name);
 
     auto cur = store_.Get(route, key);
     if (!cur) return cur.status();
+    if (!cur.value().value.has_value() &&
+        parent.value().dir_shard_state == DirShardState::kSplitting) {
+        const std::uint32_t old_bucket = DirBucketFor(name, parent.value().dir_shard_count);
+        if (old_bucket != bucket) {
+            bucket = old_bucket;
+            route = RouteKeys::Dir(parent_ino, bucket);
+            cur = store_.Get(route, key);
+            if (!cur) return cur.status();
+        }
+    }
     if (!cur.value().value.has_value()) {
         return Status::Error(ErrorCode::kNotFound, "dentry not found");
     }
@@ -1435,11 +1602,25 @@ Status MetaEngine::Rmdir(Ino parent_ino, std::string_view name) {
         (void)UnfreezeDirectory(entry.value().child_ino);
         return parent.status();
     }
-    const std::uint32_t bucket = DirBucketFor(name, parent.value().dir_shard_count);
-    const std::string route = RouteKeys::Dir(parent_ino, bucket);
+    const std::uint32_t write_shards =
+        (parent.value().dir_shard_state == DirShardState::kSplitting &&
+         parent.value().dir_splitting_to > parent.value().dir_shard_count)
+            ? parent.value().dir_splitting_to
+            : std::max<std::uint32_t>(1U, parent.value().dir_shard_count);
+    std::uint32_t bucket = DirBucketFor(name, write_shards);
+    std::string route = RouteKeys::Dir(parent_ino, bucket);
     const std::string key = MetaKeys::Dentry(name);
 
     auto cur = store_.Get(route, key);
+    if (cur.ok() && !cur.value().value.has_value() &&
+        parent.value().dir_shard_state == DirShardState::kSplitting) {
+        const std::uint32_t old_bucket = DirBucketFor(name, parent.value().dir_shard_count);
+        if (old_bucket != bucket) {
+            bucket = old_bucket;
+            route = RouteKeys::Dir(parent_ino, bucket);
+            cur = store_.Get(route, key);
+        }
+    }
     if (!cur || !cur.value().value.has_value()) {
         (void)UnfreezeDirectory(entry.value().child_ino);
         return Status::Error(ErrorCode::kNotFound, "directory entry disappeared");
@@ -1928,8 +2109,20 @@ Status MetaEngine::Rename(Ino src_parent,
         return Status::Error(ErrorCode::kNotDirectory, "rename parent must be directory");
     }
 
-    const std::uint32_t src_bucket = DirBucketFor(src_name, sp.value().dir_shard_count);
-    const std::uint32_t dst_bucket = DirBucketFor(dst_name, dp.value().dir_shard_count);
+    const auto effective_shards = [](const InodeAttr& a) {
+        return (a.dir_shard_state == DirShardState::kSplitting &&
+                a.dir_splitting_to > a.dir_shard_count)
+                   ? a.dir_splitting_to
+                   : std::max<std::uint32_t>(1U, a.dir_shard_count);
+    };
+    std::uint32_t src_bucket = DirBucketFor(src_name, effective_shards(sp.value()));
+    if (sp.value().dir_shard_state == DirShardState::kSplitting) {
+        auto probe = store_.Get(RouteKeys::Dir(src_parent, src_bucket), MetaKeys::Dentry(src_name));
+        if (probe.ok() && !probe.value().value.has_value()) {
+            src_bucket = DirBucketFor(src_name, sp.value().dir_shard_count);
+        }
+    }
+    const std::uint32_t dst_bucket = DirBucketFor(dst_name, effective_shards(dp.value()));
 
     if (src_parent == dst_parent && src_bucket == dst_bucket) {
         return RenameSameBucket(src_parent, src_bucket, src_name, dst_name);
@@ -2915,6 +3108,484 @@ Status MetaEngine::ReplaceExtentsForCompaction(Ino ino,
         return Status::Error(ErrorCode::kConflict, "inode mutated concurrently during compaction");
     }
     return Status::Ok();
+}
+
+Status MetaEngine::SplitDirectory(Ino dir_ino, std::uint32_t target_shards) {
+    if (target_shards < 2U || target_shards > 256U) {
+        return Status::Error(ErrorCode::kInvalidArgument, "target_shards must be in 2..256");
+    }
+
+    const std::string ino_route = RouteKeys::InoGroup(dir_ino);
+    std::uint32_t old_shards = 1;
+    std::uint32_t new_shards = target_shards;
+
+    // Phase 1: Transition directory attr to SPLITTING(old_shards -> new_shards) after
+    // initializing all target bucket metadata records.
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(ino_route, MetaKeys::InodeAttr());
+        if (!raw) return raw.status();
+        if (!raw.value().value.has_value()) {
+            return Status::Error(ErrorCode::kNotFound, "directory not found");
+        }
+        InodeAttr attr;
+        if (!DecodeInodeAttr(*raw.value().value, attr)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt directory attr");
+        }
+        if (attr.type != FileType::kDirectory) {
+            return Status::Error(ErrorCode::kNotDirectory, "cannot split non-directory");
+        }
+        if (attr.dir_shard_state == DirShardState::kSplitting) {
+            old_shards = std::max<std::uint32_t>(1U, attr.dir_shard_count);
+            new_shards = std::max(target_shards, attr.dir_splitting_to);
+            break;
+        }
+        old_shards = std::max<std::uint32_t>(1U, attr.dir_shard_count);
+        if (target_shards <= old_shards) {
+            return Status::Ok();  // Already at or above target shard count.
+        }
+        new_shards = target_shards;
+
+        // Initialize new buckets [old_shards, new_shards) before advertising SPLITTING.
+        for (std::uint32_t b = old_shards; b < new_shards; ++b) {
+            auto st = InitDirBucketMeta(dir_ino, b, new_shards);
+            if (!st) return st;
+        }
+
+        attr.dir_shard_state = DirShardState::kSplitting;
+        attr.dir_splitting_to = new_shards;
+        attr.ctime_ns = NowNs();
+
+        backend::ConditionalWriteRequest req;
+        req.route_key = ino_route;
+        req.request_id = NextRequestId("dir-split-begin");
+        req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::InodeAttr(),
+            .expected_value = *raw.value().value,
+        });
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::InodeAttr(),
+            .value = EncodeInodeAttr(attr),
+        });
+        auto wr = store_.ConditionalWrite(req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) {
+            InvalidateDirCache(dir_ino);
+            break;
+        }
+        if (attempt == 7) {
+            return Status::Error(ErrorCode::kConflict, "contention starting directory split");
+        }
+    }
+
+    // Phase 2: Idempotently migrate dentries from old buckets [0..old_shards) whose hash
+    // now maps to a different bucket under new_shards.
+    for (std::uint32_t old_b = 0; old_b < old_shards; ++old_b) {
+        std::optional<std::string> cursor;
+        while (true) {
+            backend::KvScanRequest scan;
+            scan.route_key = RouteKeys::Dir(dir_ino, old_b);
+            scan.prefix = MetaKeys::DentryPrefix();
+            scan.after_key = cursor;
+            scan.limit = 512;
+            auto page = store_.Scan(scan);
+            if (!page) return page.status();
+            if (page.value().entries.empty()) break;
+
+            std::vector<std::string> keys_to_delete_from_old;
+            for (const auto& kv : page.value().entries) {
+                const std::string_view entry_name =
+                    std::string_view(kv.key).substr(MetaKeys::DentryPrefix().size());
+                const std::uint32_t dst_b = DirBucketFor(entry_name, new_shards);
+                if (dst_b == old_b) continue;
+
+                // Insert into destination bucket if not already present (idempotent on resume
+                // and preserves any newer entry created directly in dst_b during split).
+                backend::ConditionalWriteRequest put_dst;
+                put_dst.route_key = RouteKeys::Dir(dir_ino, dst_b);
+                put_dst.request_id = NextRequestId("dir-split-put");
+                put_dst.compares.push_back(backend::KvCompare{
+                    .key = kv.key,
+                    .expected_exists = false,
+                });
+                put_dst.mutations.push_back(backend::KvMutation{
+                    .op = backend::KvMutation::Op::kPut,
+                    .key = kv.key,
+                    .value = kv.value,
+                });
+                auto pwr = store_.ConditionalWrite(put_dst);
+                if (!pwr) return pwr.status();
+                keys_to_delete_from_old.push_back(kv.key);
+            }
+
+            if (!keys_to_delete_from_old.empty()) {
+                backend::ConditionalWriteRequest del_old;
+                del_old.route_key = RouteKeys::Dir(dir_ino, old_b);
+                del_old.request_id = NextRequestId("dir-split-del");
+                for (const auto& k : keys_to_delete_from_old) {
+                    del_old.mutations.push_back(backend::KvMutation{
+                        .op = backend::KvMutation::Op::kDelete,
+                        .key = k,
+                    });
+                }
+                auto dwr = store_.ConditionalWrite(del_old);
+                if (!dwr) return dwr.status();
+            }
+
+            if (!page.value().next_after_key.has_value()) break;
+            cursor = page.value().next_after_key;
+        }
+    }
+
+    // Phase 3: Commit STABLE(new_shards) and refresh directory shard cache.
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(ino_route, MetaKeys::InodeAttr());
+        if (!raw) return raw.status();
+        if (!raw.value().value.has_value()) {
+            return Status::Error(ErrorCode::kNotFound, "directory disappeared during split");
+        }
+        InodeAttr attr;
+        if (!DecodeInodeAttr(*raw.value().value, attr)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt directory attr");
+        }
+        attr.dir_shard_count = new_shards;
+        attr.dir_shard_state = DirShardState::kStable;
+        attr.dir_splitting_to = 0;
+        attr.ctime_ns = NowNs();
+
+        backend::ConditionalWriteRequest req;
+        req.route_key = ino_route;
+        req.request_id = NextRequestId("dir-split-done");
+        req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::InodeAttr(),
+            .expected_value = *raw.value().value,
+        });
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::InodeAttr(),
+            .value = EncodeInodeAttr(attr),
+        });
+        auto wr = store_.ConditionalWrite(req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) {
+            CacheDirShardCount(dir_ino, new_shards);
+            return Status::Ok();
+        }
+    }
+    return Status::Error(ErrorCode::kConflict, "contention finalizing directory split");
+}
+
+Result<std::vector<PosixLock>> MetaEngine::ListPosixLocks(Ino ino) {
+    auto res = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::PosixLockTable());
+    if (!res) return res.status();
+    std::vector<PosixLock> locks;
+    if (res.value().value.has_value() && !res.value().value->empty()) {
+        if (!DecodePosixLocks(*res.value().value, locks)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt posix lock table");
+        }
+    }
+    return locks;
+}
+
+Result<std::optional<PosixLock>> MetaEngine::GetPosixLock(Ino ino, const PosixLock& query) {
+    if (query.start > query.end) {
+        return Status::Error(ErrorCode::kInvalidArgument, "lock start > end");
+    }
+    auto locks = ListPosixLocks(ino);
+    if (!locks) return locks.status();
+    for (const auto& lk : locks.value()) {
+        if (LocksConflict(lk, query)) {
+            return std::optional<PosixLock>{lk};
+        }
+    }
+    return std::optional<PosixLock>{std::nullopt};
+}
+
+Status MetaEngine::SetPosixLock(Ino ino, const PosixLock& req_lock, bool unlock) {
+    if (req_lock.owner_id.empty() || req_lock.start > req_lock.end) {
+        return Status::Error(ErrorCode::kInvalidArgument, "invalid posix lock request");
+    }
+    const std::string route = RouteKeys::InoGroup(ino);
+    const std::string key = MetaKeys::PosixLockTable();
+
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(route, key);
+        if (!raw) return raw.status();
+        std::vector<PosixLock> locks;
+        const bool existed = raw.value().value.has_value();
+        if (existed && !raw.value().value->empty()) {
+            if (!DecodePosixLocks(*raw.value().value, locks)) {
+                return Status::Error(ErrorCode::kIoError, "corrupt posix lock table");
+            }
+        }
+
+        if (!unlock) {
+            for (const auto& lk : locks) {
+                if (LocksConflict(lk, req_lock)) {
+                    return Status::Error(ErrorCode::kConflict,
+                                         "posix byte-range lock held by another owner");
+                }
+            }
+        }
+
+        // Subtract [req_lock.start, req_lock.end] from any existing locks owned by req_lock.owner_id
+        // (supports unlock, upgrade, downgrade, and range splitting cleanly).
+        std::vector<PosixLock> updated;
+        updated.reserve(locks.size() + 2);
+        for (const auto& lk : locks) {
+            if (lk.owner_id != req_lock.owner_id || !LocksOverlap(lk, req_lock)) {
+                updated.push_back(lk);
+                continue;
+            }
+            if (lk.start < req_lock.start) {
+                PosixLock left = lk;
+                left.end = req_lock.start - 1;
+                updated.push_back(std::move(left));
+            }
+            if (lk.end > req_lock.end) {
+                PosixLock right = lk;
+                right.start = req_lock.end + 1;
+                updated.push_back(std::move(right));
+            }
+        }
+        if (!unlock) {
+            updated.push_back(req_lock);
+        }
+
+        // Coalesce adjacent/same-type intervals for the same owner to keep lock table compact.
+        std::sort(updated.begin(), updated.end(), [](const PosixLock& a, const PosixLock& b) {
+            if (a.owner_id != b.owner_id) return a.owner_id < b.owner_id;
+            return a.start < b.start;
+        });
+        std::vector<PosixLock> merged;
+        merged.reserve(updated.size());
+        for (auto& lk : updated) {
+            if (!merged.empty()) {
+                auto& prev = merged.back();
+                if (prev.owner_id == lk.owner_id && prev.type == lk.type &&
+                    (prev.end == UINT64_MAX || prev.end + 1 >= lk.start)) {
+                    prev.end = std::max(prev.end, lk.end);
+                    continue;
+                }
+            }
+            merged.push_back(std::move(lk));
+        }
+
+        backend::ConditionalWriteRequest wr_req;
+        wr_req.route_key = route;
+        wr_req.request_id = NextRequestId(unlock ? "posix-unlock" : "posix-lock");
+        wr_req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::InodeAttr(),
+            .expected_exists = true,
+        });
+        if (existed) {
+            wr_req.compares.push_back(backend::KvCompare{
+                .key = key,
+                .expected_value = *raw.value().value,
+            });
+        } else {
+            wr_req.compares.push_back(backend::KvCompare{
+                .key = key,
+                .expected_exists = false,
+            });
+        }
+        if (merged.empty()) {
+            wr_req.mutations.push_back(backend::KvMutation{
+                .op = backend::KvMutation::Op::kDelete,
+                .key = key,
+            });
+        } else {
+            wr_req.mutations.push_back(backend::KvMutation{
+                .op = backend::KvMutation::Op::kPut,
+                .key = key,
+                .value = EncodePosixLocks(merged),
+            });
+        }
+        auto wr = store_.ConditionalWrite(wr_req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) return Status::Ok();
+        if (wr.value().failed_key == MetaKeys::InodeAttr()) {
+            return Status::Error(ErrorCode::kNotFound, "inode not found");
+        }
+    }
+    return Status::Error(ErrorCode::kConflict, "contention updating posix lock table");
+}
+
+Status MetaEngine::ReleaseOwnerLocks(Ino ino, std::string_view owner_id) {
+    PosixLock all;
+    all.owner_id = std::string(owner_id);
+    all.start = 0;
+    all.end = UINT64_MAX;
+    auto st = SetPosixLock(ino, all, true);
+    if (st.code() == ErrorCode::kNotFound) return Status::Ok();
+    return st;
+}
+
+Result<CapsState> MetaEngine::GetCapsState(Ino ino) {
+    auto res = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::Caps());
+    if (!res) return res.status();
+    CapsState cs;
+    if (res.value().value.has_value() && !res.value().value->empty()) {
+        if (!DecodeCapsState(*res.value().value, cs)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt caps state");
+        }
+    }
+    return cs;
+}
+
+Result<CapAcquireResult> MetaEngine::AcquireCaps(Ino ino, const CapHolder& requester) {
+    if (requester.session_id.empty() || requester.cap_mask == kCapNone) {
+        return Status::Error(ErrorCode::kInvalidArgument, "session_id and cap_mask required");
+    }
+    const std::string route = RouteKeys::InoGroup(ino);
+    const std::string key = MetaKeys::Caps();
+
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(route, key);
+        if (!raw) return raw.status();
+        CapsState cs;
+        const bool existed = raw.value().value.has_value();
+        if (existed && !raw.value().value->empty()) {
+            if (!DecodeCapsState(*raw.value().value, cs)) {
+                return Status::Error(ErrorCode::kIoError, "corrupt caps state");
+            }
+        }
+
+        std::vector<CapHolder> conflicts;
+        for (const auto& h : cs.holders) {
+            if (h.session_id == requester.session_id) continue;
+            if (CapsConflict(h.cap_mask, requester.cap_mask)) {
+                conflicts.push_back(h);
+            }
+        }
+        if (!conflicts.empty()) {
+            return CapAcquireResult{
+                .granted = false,
+                .epoch = cs.epoch,
+                .granted_mask = kCapNone,
+                .conflicting_holders = std::move(conflicts),
+            };
+        }
+
+        bool found = false;
+        std::uint32_t final_mask = requester.cap_mask;
+        for (auto& h : cs.holders) {
+            if (h.session_id == requester.session_id) {
+                h.cap_mask |= requester.cap_mask;
+                h.lease_id = requester.lease_id;
+                h.lease_generation = requester.lease_generation;
+                h.granted_at_ns = NowNs();
+                final_mask = h.cap_mask;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            CapHolder copy = requester;
+            copy.granted_at_ns = NowNs();
+            cs.holders.push_back(std::move(copy));
+        }
+        ++cs.epoch;
+
+        backend::ConditionalWriteRequest wr_req;
+        wr_req.route_key = route;
+        wr_req.request_id = NextRequestId("acquire-caps");
+        wr_req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::InodeAttr(),
+            .expected_exists = true,
+        });
+        if (existed) {
+            wr_req.compares.push_back(backend::KvCompare{
+                .key = key,
+                .expected_value = *raw.value().value,
+            });
+        } else {
+            wr_req.compares.push_back(backend::KvCompare{
+                .key = key,
+                .expected_exists = false,
+            });
+        }
+        wr_req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = key,
+            .value = EncodeCapsState(cs),
+        });
+        auto wr = store_.ConditionalWrite(wr_req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) {
+            return CapAcquireResult{
+                .granted = true,
+                .epoch = cs.epoch,
+                .granted_mask = final_mask,
+                .conflicting_holders = {},
+            };
+        }
+        if (wr.value().failed_key == MetaKeys::InodeAttr()) {
+            return Status::Error(ErrorCode::kNotFound, "inode not found");
+        }
+    }
+    return Status::Error(ErrorCode::kConflict, "contention acquiring caps");
+}
+
+Status MetaEngine::ReleaseCaps(Ino ino, std::string_view session_id, std::uint32_t release_mask) {
+    if (session_id.empty()) return Status::Ok();
+    const std::string route = RouteKeys::InoGroup(ino);
+    const std::string key = MetaKeys::Caps();
+
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(route, key);
+        if (!raw) return raw.status();
+        if (!raw.value().value.has_value() || raw.value().value->empty()) {
+            return Status::Ok();
+        }
+        CapsState cs;
+        if (!DecodeCapsState(*raw.value().value, cs)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt caps state");
+        }
+
+        std::vector<CapHolder> remaining;
+        remaining.reserve(cs.holders.size());
+        bool changed = false;
+        for (auto& h : cs.holders) {
+            if (h.session_id == session_id) {
+                const std::uint32_t next_mask = h.cap_mask & ~release_mask;
+                if (next_mask != h.cap_mask) changed = true;
+                if (next_mask != kCapNone) {
+                    h.cap_mask = next_mask;
+                    remaining.push_back(std::move(h));
+                }
+            } else {
+                remaining.push_back(std::move(h));
+            }
+        }
+        if (!changed) return Status::Ok();
+        cs.holders = std::move(remaining);
+        ++cs.epoch;
+
+        backend::ConditionalWriteRequest wr_req;
+        wr_req.route_key = route;
+        wr_req.request_id = NextRequestId("release-caps");
+        wr_req.compares.push_back(backend::KvCompare{
+            .key = key,
+            .expected_value = *raw.value().value,
+        });
+        if (cs.holders.empty()) {
+            wr_req.mutations.push_back(backend::KvMutation{
+                .op = backend::KvMutation::Op::kDelete,
+                .key = key,
+            });
+        } else {
+            wr_req.mutations.push_back(backend::KvMutation{
+                .op = backend::KvMutation::Op::kPut,
+                .key = key,
+                .value = EncodeCapsState(cs),
+            });
+        }
+        auto wr = store_.ConditionalWrite(wr_req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) return Status::Ok();
+    }
+    return Status::Error(ErrorCode::kConflict, "contention releasing caps");
 }
 
 Result<std::vector<std::uint64_t>> MetaEngine::ListPendingBlobGcs() {

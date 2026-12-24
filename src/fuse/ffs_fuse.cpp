@@ -4,6 +4,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <sys/file.h>
 #include <sys/stat.h>
 
 #ifdef FFS_ENABLE_FUSE
@@ -235,8 +236,42 @@ Status FuseFrontend::Release(std::uint64_t fh) {
         }
     }
     Status close_meta = meta_.CloseFile(handle->ino, handle->session_id);
+    (void)meta_.ReleaseOwnerLocks(handle->ino, handle->session_id);
     if (!close_writer) return close_writer;
     return close_meta;
+}
+
+Result<std::optional<PosixLock>> FuseFrontend::GetLock(Ino ino, const PosixLock& query) {
+    return meta_.GetPosixLock(ino, query);
+}
+
+Status FuseFrontend::SetLock(Ino ino, const PosixLock& lock, bool unlock) {
+    return meta_.SetPosixLock(ino, lock, unlock);
+}
+
+Status FuseFrontend::Flock(std::uint64_t fh, int op) {
+    auto handle = FindHandle(fh);
+    if (!handle) {
+        return Status::Error(ErrorCode::kInvalidArgument, "invalid file handle for flock");
+    }
+    const int base_op = op & ~LOCK_NB;
+    PosixLock lk;
+    lk.owner_id = handle->session_id;
+    lk.session_id = handle->session_id;
+    lk.start = 0;
+    lk.end = UINT64_MAX;
+    if (base_op == LOCK_UN) {
+        return meta_.SetPosixLock(handle->ino, lk, true);
+    }
+    if (base_op == LOCK_SH) {
+        lk.type = PosixLockType::kRead;
+        return meta_.SetPosixLock(handle->ino, lk, false);
+    }
+    if (base_op == LOCK_EX) {
+        lk.type = PosixLockType::kWrite;
+        return meta_.SetPosixLock(handle->ino, lk, false);
+    }
+    return Status::Error(ErrorCode::kInvalidArgument, "unsupported flock operation");
 }
 
 #ifdef FFS_ENABLE_FUSE
@@ -616,6 +651,53 @@ void LlRemoveXattr(fuse_req_t req, fuse_ino_t ino, const char* name) {
     fuse_reply_err(req, st.code() == ErrorCode::kNotFound ? ENODATA : StatusToErrno(st));
 }
 
+PosixLock FromFlock(const struct flock* lock, std::uint64_t lock_owner) {
+    PosixLock out;
+    out.owner_id = "lock-owner-" + std::to_string(lock_owner);
+    out.pid = static_cast<std::uint64_t>(lock->l_pid);
+    out.type = (lock->l_type == F_WRLCK) ? PosixLockType::kWrite : PosixLockType::kRead;
+    out.start = lock->l_start > 0 ? static_cast<std::uint64_t>(lock->l_start) : 0ULL;
+    if (lock->l_len == 0) {
+        out.end = UINT64_MAX;
+    } else {
+        out.end = out.start + static_cast<std::uint64_t>(lock->l_len) - 1ULL;
+    }
+    return out;
+}
+
+void LlGetLk(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info* fi, struct flock* lock) {
+    PosixLock q = FromFlock(lock, fi->lock_owner);
+    auto res = Self(req)->GetLock(ino, q);
+    if (!res) {
+        fuse_reply_err(req, StatusToErrno(res.status()));
+        return;
+    }
+    struct flock reply = *lock;
+    if (!res.value().has_value()) {
+        reply.l_type = F_UNLCK;
+    } else {
+        const auto& c = *res.value();
+        reply.l_type = (c.type == PosixLockType::kWrite) ? F_WRLCK : F_RDLCK;
+        reply.l_whence = SEEK_SET;
+        reply.l_start = static_cast<off_t>(c.start);
+        reply.l_len = (c.end == UINT64_MAX) ? 0 : static_cast<off_t>(c.end - c.start + 1);
+        reply.l_pid = static_cast<pid_t>(c.pid);
+    }
+    fuse_reply_lock(req, &reply);
+}
+
+void LlSetLk(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info* fi, struct flock* lock,
+             int /*sleep*/) {
+    const bool unlock = (lock->l_type == F_UNLCK);
+    PosixLock lk = FromFlock(lock, fi->lock_owner);
+    auto st = Self(req)->SetLock(ino, lk, unlock);
+    fuse_reply_err(req, StatusToErrno(st));
+}
+
+void LlFlock(fuse_req_t req, fuse_ino_t /*ino*/, struct fuse_file_info* fi, int op) {
+    fuse_reply_err(req, StatusToErrno(Self(req)->Flock(fi->fh, op)));
+}
+
 }  // namespace
 
 Status FuseFrontend::RunMountLoop() {
@@ -660,6 +742,9 @@ Status FuseFrontend::RunMountLoop() {
     ops.getxattr = LlGetXattr;
     ops.listxattr = LlListXattr;
     ops.removexattr = LlRemoveXattr;
+    ops.getlk = LlGetLk;
+    ops.setlk = LlSetLk;
+    ops.flock = LlFlock;
 
     struct fuse_session* se = fuse_session_new(&args, &ops, sizeof(ops), this);
     if (!se) {

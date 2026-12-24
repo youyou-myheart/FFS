@@ -46,6 +46,12 @@ target_link_libraries(test_cache_and_usrbio PRIVATE ffs_usrbio ffs_client ffs_ca
 add_test(NAME test_cache_and_usrbio COMMAND test_cache_and_usrbio)
 set_tests_properties(test_cache_and_usrbio PROPERTIES LABELS "integration")
 
+add_executable(test_m3_scale_and_locks integration/test_m3_scale_and_locks.cpp)
+target_include_directories(test_m3_scale_and_locks PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_m3_scale_and_locks PRIVATE ffs_fuse ffs_worker ffs_client ffs_cache ffs_meta ffs_backend ffs_data ffs_common)
+add_test(NAME test_m3_scale_and_locks COMMAND test_m3_scale_and_locks)
+set_tests_properties(test_m3_scale_and_locks PROPERTIES LABELS "integration")
+
 if(FFS_ENABLE_FSTORE)
     add_executable(ffs_e2e_test e2e/ffs_e2e_test.cpp)
     target_include_directories(ffs_e2e_test PRIVATE ${CMAKE_SOURCE_DIR}/src)

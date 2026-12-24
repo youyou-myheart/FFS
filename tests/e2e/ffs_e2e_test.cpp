@@ -164,6 +164,50 @@ int RunPosixAcceptance(ffsys::backend::FStoreMetaAdapter& meta_store,
     Require(u_got == cross_payload, "USRBIO zero-copy payload exact on real FStore");
     u_srv.Stop();
 
+    // 5. M3 Verification on real FStore:
+    //    - Dynamic online directory hash split (1 -> 8 buckets)
+    //    - Linearizable POSIX byte-range lock & distributed Caps negotiation
+    //    - Hot-to-Cold EC Tiering migration + old Blob GC
+    auto sharded_dir = meta.Mkdir(ffsys::kRootIno, "m3-sharded", 0755);
+    Require(sharded_dir.ok(), "mkdir m3-sharded");
+    for (int i = 0; i < 24; ++i) {
+        Require(meta.Create(sharded_dir.value().ino, "f-" + std::to_string(i)).ok(),
+                "populate dir before split");
+    }
+    Require(meta.SplitDirectory(sharded_dir.value().ino, 8).ok(), "split dir 1->8 on real FStore");
+    Require(meta.Readdir(sharded_dir.value().ino).value().size() == 24,
+            "all 24 entries preserved across 8 FMeta buckets");
+    Require(meta.Lookup(sharded_dir.value().ino, "f-17").ok(), "lookup in 8-bucket sharded dir");
+
+    ffsys::PosixLock lk_a{.owner_id = "rank-A", .pid = 10, .type = ffsys::PosixLockType::kWrite, .start = 0, .end = 4095};
+    ffsys::PosixLock lk_b{.owner_id = "rank-B", .pid = 11, .type = ffsys::PosixLockType::kRead, .start = 2048, .end = 8191};
+    Require(meta.SetPosixLock(hpc_file.value().ino, lk_a).ok(), "acquire write lock on real FStore");
+    Require(meta.SetPosixLock(hpc_file.value().ino, lk_b).code() == ffsys::ErrorCode::kConflict,
+            "conflicting read lock rejected on real FStore");
+    Require(meta.ReleaseOwnerLocks(hpc_file.value().ino, "rank-A").ok(), "release rank-A lock");
+
+    auto cap_a = meta.AcquireCaps(hpc_file.value().ino, ffsys::CapHolder{
+                                                            .session_id = "gpu-0",
+                                                            .lease_id = 1,
+                                                            .cap_mask = ffsys::kCapDataWrite,
+                                                        });
+    Require(cap_a.ok() && cap_a.value().granted, "acquire Fw cap on real FStore");
+    auto cap_b = meta.AcquireCaps(hpc_file.value().ino, ffsys::CapHolder{
+                                                            .session_id = "gpu-1",
+                                                            .lease_id = 2,
+                                                            .cap_mask = ffsys::kCapDataRead,
+                                                        });
+    Require(cap_b.ok() && !cap_b.value().granted && cap_b.value().conflicting_holders.size() == 1,
+            "Fr conflicts with gpu-0 Fw on real FStore");
+    Require(meta.ReleaseCaps(hpc_file.value().ino, "gpu-0").ok(), "release Fw cap");
+
+    auto tiered = worker.TierFileToColdEc(hpc_file.value().ino);
+    Require(tiered.ok() && tiered.value(), "tier file to Cold EC segment on real FStore");
+    Require(worker.RunOnce().ok(), "drain old hot segment blob after tiering");
+    Require(data.ReadString(hpc_file.value().ino, cross_off, cross_payload.size()).value() ==
+                cross_payload,
+            "tiered file reads back 100% identical on real FStore");
+
     const auto cold_us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
     const auto l1_us = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
     const auto l2_us = std::chrono::duration_cast<std::chrono::microseconds>(t3 - t2).count();

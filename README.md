@@ -31,9 +31,9 @@ FFS/
 │   ├── client/            端到端 FileDataEngine + FileWriteSession（0 Blob Inline / 1:W Segment Blob / 跨槽并发条带写）
 │   ├── fuse/              FUSE3 低层异步挂载前端（FuseFrontend + libfuse3 绑定，支持真机挂载）
 │   ├── usrbio/            共享内存无锁 SQ/CQ RingBuffer 零拷贝通道（UsrbioChannel / UsrbioServer / UsrbioClient）
-│   ├── intercept/         (M2) LD_PRELOAD 透明加速库
-│   ├── mpi/               (M3) MPI-IO ROMIO ADIO 驱动
-│   ├── worker/            后台维护引擎 MaintenanceWorker（Intent 恢复 / 单文件 Compaction / 物理 DeleteBlob GC）
+│   ├── intercept/         LD_PRELOAD 透明加速共享库 (libffs_intercept)，将应用 POSIX I/O 透明路由至 USRBIO
+│   ├── mpi/               (M4) MPI-IO ROMIO ADIO 驱动
+│   ├── worker/            后台维护引擎 MaintenanceWorker（Intent 恢复 / 单文件 Compaction / 冷热 EC 分层 / 目录在线分裂 / 物理 GC）
 │   └── cli/               统一命令行工具 (ffs)
 ├── tests/                 单元测试、POSIX 语义测试与故障验证
 └── benchmarks/            (M2+) IOR / mdtest / Checkpoint 基准套件

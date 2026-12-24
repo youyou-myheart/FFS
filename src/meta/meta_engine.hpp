@@ -118,6 +118,22 @@ public:
     Status Truncate(Ino ino, std::uint64_t new_size);
     Status PunchHole(Ino ino, std::uint64_t offset, std::uint64_t length);
 
+    // Online dynamic directory hash sharding (e.g. 1 -> 8 -> 64 -> 256 buckets).
+    // Safe & resumable: transitions dir to SPLITTING (dual-lookup), migrates entries
+    // in batches without cross-shard transactions, then flips to STABLE(target_shards).
+    Status SplitDirectory(Ino dir_ino, std::uint32_t target_shards);
+
+    // Linearizable single-group POSIX byte-range locks (fcntl F_GETLK/F_SETLK & flock).
+    Result<std::optional<PosixLock>> GetPosixLock(Ino ino, const PosixLock& query);
+    Status SetPosixLock(Ino ino, const PosixLock& lock, bool unlock = false);
+    Status ReleaseOwnerLocks(Ino ino, std::string_view owner_id);
+    Result<std::vector<PosixLock>> ListPosixLocks(Ino ino);
+
+    // Distributed client capability negotiation (Fs/Fx/Fr/Fw/Fi) under ino:<ino>/caps.
+    Result<CapAcquireResult> AcquireCaps(Ino ino, const CapHolder& requester);
+    Status ReleaseCaps(Ino ino, std::string_view session_id, std::uint32_t release_mask = 0xFFFFFFFFU);
+    Result<CapsState> GetCapsState(Ino ino);
+
     // Directory shard metadata cache metrics (1-RTT Lookup optimization).
     std::uint64_t DirCacheHits() const noexcept { return dir_cache_hits_.load(std::memory_order_relaxed); }
     std::uint64_t DirCacheMisses() const noexcept { return dir_cache_misses_.load(std::memory_order_relaxed); }
@@ -195,6 +211,22 @@ private:
     std::atomic<std::uint64_t> req_seq_{1};
     RenameFaultPoint rename_fault_point_ = RenameFaultPoint::kNone;
 
+    struct DirRoutingInfo {
+        std::uint32_t shard_count = 1;
+        DirShardState state = DirShardState::kStable;
+        std::uint32_t splitting_to = 0;
+
+        std::uint32_t WriteShardCount() const noexcept {
+            return (state == DirShardState::kSplitting && splitting_to > shard_count)
+                       ? splitting_to
+                       : shard_count;
+        }
+        std::uint32_t ActiveBucketCount() const noexcept {
+            return std::max(shard_count, WriteShardCount());
+        }
+    };
+
+    Result<DirRoutingInfo> ResolveDirRouting(Ino dir_ino);
     Result<std::uint32_t> ResolveDirShardCount(Ino dir_ino);
     void CacheDirShardCount(Ino dir_ino, std::uint32_t shard_count);
 

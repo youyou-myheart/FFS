@@ -35,6 +35,51 @@ void MaintenanceWorker::WatchInode(Ino ino) {
 }
 
 Result<bool> MaintenanceWorker::CompactFile(Ino ino, bool force) {
+    return RewriteFileToTier(ino, opts_.compaction_tier, force, "compact");
+}
+
+Result<bool> MaintenanceWorker::TierFileToColdEc(Ino ino) {
+    auto segs_res = meta_.ListSegments(ino);
+    if (!segs_res) return segs_res.status();
+    bool has_non_ec = false;
+    for (const auto& s : segs_res.value()) {
+        if (s.tier != SpaceTier::kColdEc) {
+            has_non_ec = true;
+            break;
+        }
+    }
+    if (!segs_res.value().empty() && !has_non_ec) {
+        return false;  // Already tiered to Cold EC Space.
+    }
+    return RewriteFileToTier(ino, SpaceTier::kColdEc, true, "tier-ec");
+}
+
+Result<bool> MaintenanceWorker::MaybeSplitDirectory(Ino dir_ino,
+                                                    std::uint32_t split_threshold,
+                                                    std::uint32_t target_shards) {
+    auto attr = meta_.GetAttr(dir_ino);
+    if (!attr) return attr.status();
+    if (attr.value().type != FileType::kDirectory) {
+        return Status::Error(ErrorCode::kNotDirectory, "target is not a directory");
+    }
+    if (attr.value().dir_shard_count >= target_shards &&
+        attr.value().dir_shard_state == DirShardState::kStable) {
+        return false;
+    }
+    auto entries = meta_.Readdir(dir_ino);
+    if (!entries) return entries.status();
+    if (entries.value().size() < split_threshold &&
+        attr.value().dir_shard_state == DirShardState::kStable) {
+        return false;
+    }
+    if (auto st = meta_.SplitDirectory(dir_ino, target_shards); !st) return st;
+    return true;
+}
+
+Result<bool> MaintenanceWorker::RewriteFileToTier(Ino ino,
+                                                  SpaceTier target_tier,
+                                                  bool force,
+                                                  std::string_view tag) {
     auto attr_res = meta_.GetAttr(ino);
     if (!attr_res) return attr_res.status();
     const InodeAttr& attr = attr_res.value();
@@ -91,25 +136,25 @@ Result<bool> MaintenanceWorker::CompactFile(Ino ino, bool force) {
         return true;
     }
 
-    // Create ONE clean Compacted Segment Blob for all merged live slot ranges.
+    // Create ONE clean target Segment Blob on target_tier for all merged live slot ranges.
     const std::uint64_t op_id = seq_.fetch_add(1, std::memory_order_relaxed);
-    const std::string blob_name =
-        "ffs-compact-" + std::to_string(ino) + "-" + instance_id_ + "-" + std::to_string(op_id);
+    const std::string blob_name = "ffs-" + std::string(tag) + "-" + std::to_string(ino) + "-" +
+                                  instance_id_ + "-" + std::to_string(op_id);
     const std::string req_id =
-        "ffs-compact-req-" + instance_id_ + "-" + std::to_string(op_id);
+        "ffs-" + std::string(tag) + "-req-" + instance_id_ + "-" + std::to_string(op_id);
     const std::uint32_t initial_chunks =
         static_cast<std::uint32_t>(std::min<std::size_t>(merged_ranges.size(), 1024U));
 
     if (auto st = meta_.RecordSegmentIntent(ino, SegmentIntent{
                                                      .blob_name = blob_name,
-                                                     .tier = opts_.compaction_tier,
+                                                     .tier = target_tier,
                                                      .owner_session_id = "maintenance-worker",
                                                  });
         !st) {
         return st;
     }
 
-    auto created = chunks_.CreateBlob(opts_.compaction_tier, blob_name, initial_chunks, req_id);
+    auto created = chunks_.CreateBlob(target_tier, blob_name, initial_chunks, req_id);
     if (!created) {
         (void)meta_.ClearSegmentIntent(ino, blob_name);
         return created.status();
@@ -123,7 +168,7 @@ Result<bool> MaintenanceWorker::CompactFile(Ino ino, bool force) {
     if (auto st = meta_.RegisterSegment(ino, FileSegment{
                                                  .blob_seq_id = compact_blob_id,
                                                  .space_id = compact_space_id,
-                                                 .tier = opts_.compaction_tier,
+                                                 .tier = target_tier,
                                                  .blob_name = blob_name,
                                                  .owner_session_id = "maintenance-worker",
                                                  .allocated_chunks = chunk_pool.size(),

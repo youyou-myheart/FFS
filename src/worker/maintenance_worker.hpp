@@ -53,6 +53,15 @@ public:
     // Returns true if compacted, false if skipped (not fragmented / inline / empty).
     Result<bool> CompactFile(Ino ino, bool force = false);
 
+    // Migrates a Frozen/Sealed regular file from Hot Replica tier to Cold EC Space
+    // (SpaceTier::kColdEc) via atomic extent swap and queues old Hot Segment Blobs for GC.
+    Result<bool> TierFileToColdEc(Ino ino);
+
+    // Splits a hot directory online when its entry count exceeds split_threshold.
+    Result<bool> MaybeSplitDirectory(Ino dir_ino,
+                                     std::uint32_t split_threshold,
+                                     std::uint32_t target_shards = 8);
+
     // Runs one full maintenance cycle synchronously (great for tests & CLI fsck/gc).
     Result<MaintenanceReport> RunOnce(const std::vector<Ino>& candidate_inos = {});
 
@@ -64,6 +73,11 @@ public:
     void WatchInode(Ino ino);
 
 private:
+    Result<bool> RewriteFileToTier(Ino ino,
+                                   SpaceTier target_tier,
+                                   bool force,
+                                   std::string_view tag);
+
     meta::MetaEngine& meta_;
     backend::IChunkEngine& chunks_;
     data::FileDataEngine& data_;

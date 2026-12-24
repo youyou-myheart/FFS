@@ -88,6 +88,7 @@ def build_and_run_direct(source: Path, build: Path, suite: str, skip_build: bool
         ("test_file_data_engine", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + [source / "tests/integration/test_file_data_engine.cpp"]),
         ("test_fuse_and_worker", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + worker_srcs + fuse_srcs + [source / "tests/integration/test_fuse_and_worker.cpp"]),
         ("test_cache_and_usrbio", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + usrbio_srcs + [source / "tests/integration/test_cache_and_usrbio.cpp"]),
+        ("test_m3_scale_and_locks", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + worker_srcs + fuse_srcs + [source / "tests/integration/test_m3_scale_and_locks.cpp"]),
         ("ffs", "cli", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + usrbio_srcs + worker_srcs + fuse_srcs + [source / "src/cli/ffs_cli.cpp"]),
         ("ffs_bench", "bench", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "benchmarks/ffs_bench.cpp"]),
     ]

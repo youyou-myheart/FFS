@@ -169,6 +169,41 @@ struct SegmentIntent {
     std::uint64_t created_at_ns = 0;
 };
 
+enum class PosixLockType : std::uint8_t {
+    kRead = 0,
+    kWrite = 1,
+};
+
+struct PosixLock {
+    std::string owner_id;
+    std::string session_id;
+    LeaseId lease_id = 0;
+    std::uint64_t pid = 0;
+    PosixLockType type = PosixLockType::kRead;
+    std::uint64_t start = 0;
+    std::uint64_t end = UINT64_MAX;  // Inclusive; UINT64_MAX means EOF
+};
+
+struct CapHolder {
+    std::string session_id;
+    LeaseId lease_id = 0;
+    Gen lease_generation = 0;
+    std::uint32_t cap_mask = kCapNone;
+    std::uint64_t granted_at_ns = 0;
+};
+
+struct CapsState {
+    Epoch epoch = 0;
+    std::vector<CapHolder> holders;
+};
+
+struct CapAcquireResult {
+    bool granted = false;
+    Epoch epoch = 0;
+    std::uint32_t granted_mask = kCapNone;
+    std::vector<CapHolder> conflicting_holders;
+};
+
 enum class CrossTxnState : std::uint8_t {
     kPreparing = 0,
     kCommitted = 1,

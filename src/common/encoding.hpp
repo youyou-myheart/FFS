@@ -166,6 +166,7 @@ struct MetaKeys {
     }
 
     static std::string LockPrefix() { return "lock/"; }
+    static std::string PosixLockTable() { return "locks"; }
     static std::string TxPrefix() { return "tx/"; }
     static std::string TxIntent(std::string_view tx_id) {
         std::string key;

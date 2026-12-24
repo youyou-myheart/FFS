@@ -80,6 +80,11 @@ public:
     Status Fsync(std::uint64_t fh);
     Status Release(std::uint64_t fh);
 
+    // POSIX byte-range locks (fcntl) & whole-file flock.
+    Result<std::optional<PosixLock>> GetLock(Ino ino, const PosixLock& query);
+    Status SetLock(Ino ino, const PosixLock& lock, bool unlock = false);
+    Status Flock(std::uint64_t fh, int op);
+
     std::size_t OpenHandleCount() const;
 
     // Mounts mountpoint and runs the multithreaded FUSE3 low-level event loop (Linux only).
