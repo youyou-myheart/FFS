@@ -4,6 +4,7 @@
 #include "support/unit.hpp"
 
 #include <atomic>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <vector>

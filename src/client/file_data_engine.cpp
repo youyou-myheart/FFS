@@ -3,7 +3,9 @@
 #include "data/extent_map.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
+#include <unistd.h>
 #include <vector>
 
 namespace ffsys::data {
@@ -34,8 +36,9 @@ Status FileWriteSession::EnsureSegmentCreated() {
     if (blob_seq_id_ != 0) return Status::Ok();
 
     const std::uint64_t seq = engine_.NextOpSeq();
-    blob_name_ = "ffs-ino-" + std::to_string(ino_) + "-" + session_id_ + "-" + std::to_string(seq);
-    const std::string req_id = "ffs-create-seg-" + std::to_string(seq);
+    blob_name_ = "ffs-ino-" + std::to_string(ino_) + "-" + session_id_ + "-" +
+                 engine_.InstanceId() + "-" + std::to_string(seq);
+    const std::string req_id = "ffs-create-seg-" + engine_.InstanceId() + "-" + std::to_string(seq);
 
     // Step 1: Persist crash-recovery intent BEFORE calling FStore CreateBlob so any crash
     // between CreateBlob and RegisterSegment can be deterministically reclaimed by GC.
@@ -95,7 +98,8 @@ Result<backend::AllocatedChunk> FileWriteSession::TakeNextChunk() {
 
     if (ready_chunks_.empty()) {
         const std::uint64_t seq = engine_.NextOpSeq();
-        const std::string req_id = "ffs-refill-seg-" + std::to_string(seq);
+        const std::string req_id =
+            "ffs-refill-seg-" + engine_.InstanceId() + "-" + std::to_string(seq);
         auto more = engine_.chunks_
                         .AllocateMoreChunksAsync(blob_seq_id_, opts_.refill_chunks, req_id)
                         .get();
@@ -365,7 +369,16 @@ FileDataEngine::FileDataEngine(meta::MetaEngine& meta,
                                backend::IChunkEngine& chunks,
                                IBufferPool& pool,
                                FileDataOptions opts)
-    : meta_(meta), chunks_(chunks), pool_(pool), opts_(opts) {}
+    : meta_(meta), chunks_(chunks), pool_(pool), opts_(opts) {
+    static std::atomic<std::uint64_t> g_engine_seq{1};
+    const auto now_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    instance_id_ = std::to_string(static_cast<std::uint64_t>(::getpid())) + "-" +
+                   std::to_string(now_ns) + "-" +
+                   std::to_string(g_engine_seq.fetch_add(1, std::memory_order_relaxed));
+}
 
 std::unique_ptr<FileWriteSession> FileDataEngine::OpenWriteSession(Ino ino,
                                                                    std::string session_id,

@@ -9,4 +9,7 @@ target_link_libraries(ffs PRIVATE
     ffs_backend
     ffs_data
     ffs_meta
+    ffs_client
+    ffs_worker
+    ffs_fuse
 )

@@ -34,5 +34,17 @@ target_link_libraries(test_file_data_engine PRIVATE ffs_client ffs_meta ffs_back
 add_test(NAME test_file_data_engine COMMAND test_file_data_engine)
 set_tests_properties(test_file_data_engine PROPERTIES LABELS "integration")
 
+add_executable(test_fuse_and_worker integration/test_fuse_and_worker.cpp)
+target_include_directories(test_fuse_and_worker PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_fuse_and_worker PRIVATE ffs_fuse ffs_worker ffs_client ffs_meta ffs_backend ffs_data ffs_common)
+add_test(NAME test_fuse_and_worker COMMAND test_fuse_and_worker)
+set_tests_properties(test_fuse_and_worker PROPERTIES LABELS "integration")
+
+if(FFS_ENABLE_FSTORE)
+    add_executable(ffs_e2e_test e2e/ffs_e2e_test.cpp)
+    target_include_directories(ffs_e2e_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(ffs_e2e_test PRIVATE ffs_fuse ffs_worker ffs_client ffs_meta ffs_backend ffs_data ffs_common)
+endif()
+
 add_test(NAME cli_selftest COMMAND $<TARGET_FILE:ffs> selftest)
 set_tests_properties(cli_selftest PROPERTIES LABELS "integration")

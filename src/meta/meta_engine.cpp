@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <unistd.h>
 #include <unordered_set>
 
 namespace ffsys::meta {
@@ -343,7 +344,12 @@ bool ParseBe64Hex(std::string_view hex, std::uint64_t& out) {
 }  // namespace
 
 MetaEngine::MetaEngine(backend::IMetaStore& store, std::string client_id)
-    : store_(store), client_id_(std::move(client_id)) {}
+    : store_(store), client_id_(std::move(client_id)) {
+    static std::atomic<std::uint64_t> g_meta_seq{1};
+    client_id_ += "-" + std::to_string(static_cast<std::uint64_t>(::getpid())) + "-" +
+                  std::to_string(NowNs()) + "-" +
+                  std::to_string(g_meta_seq.fetch_add(1, std::memory_order_relaxed));
+}
 
 std::uint64_t MetaEngine::NowNs() {
     const auto now = std::chrono::system_clock::now().time_since_epoch();
@@ -1068,9 +1074,10 @@ Status MetaEngine::ReclaimInode(Ino ino) {
         if (!wr) return wr.status();
     }
 
-    // Step 1b: Scan all seg/* and seg_intent/* keys so every 1:W File-Writer Segment Blob
-    // owned by this file is reclaimed (even if it had 0 committed extents).
-    for (const std::string& prefix : {MetaKeys::SegmentPrefix(), MetaKeys::SegmentIntentPrefix()}) {
+    // Step 1b: Scan all seg/*, seg_intent/*, and x/* keys so every 1:W File-Writer Segment Blob
+    // and extended attribute owned by this file is reclaimed cleanly (zero FMeta KV leaks).
+    for (const std::string& prefix :
+         {MetaKeys::SegmentPrefix(), MetaKeys::SegmentIntentPrefix(), MetaKeys::XattrPrefix()}) {
         while (true) {
             backend::KvScanRequest scan;
             scan.route_key = RouteKeys::InoGroup(ino);
@@ -2679,6 +2686,235 @@ Result<std::size_t> MetaEngine::ReclaimUnreferencedSealedSegments(Ino ino) {
         ++reclaimed;
     }
     return reclaimed;
+}
+
+Result<InodeAttr> MetaEngine::SetAttr(Ino ino, const SetAttrRequest& req) {
+    if ((req.mask & kSetAttrSize) != 0) {
+        if (auto st = Truncate(ino, req.size); !st) return st;
+    }
+    const std::uint32_t meta_mask = req.mask & ~kSetAttrSize;
+    if (meta_mask == kSetAttrNone) {
+        return GetAttr(ino);
+    }
+
+    const std::string route = RouteKeys::InoGroup(ino);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(route, MetaKeys::InodeAttr());
+        if (!raw) return raw.status();
+        if (!raw.value().value.has_value()) {
+            return Status::Error(ErrorCode::kNotFound, "inode not found");
+        }
+        InodeAttr attr;
+        if (!DecodeInodeAttr(*raw.value().value, attr)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
+        }
+        if ((meta_mask & kSetAttrMode) != 0) attr.mode = req.mode;
+        if ((meta_mask & kSetAttrUid) != 0) attr.uid = req.uid;
+        if ((meta_mask & kSetAttrGid) != 0) attr.gid = req.gid;
+        if ((meta_mask & kSetAttrAtime) != 0) attr.atime_ns = req.atime_ns;
+        if ((meta_mask & kSetAttrMtime) != 0) attr.mtime_ns = req.mtime_ns;
+        attr.ctime_ns = NowNs();
+
+        backend::ConditionalWriteRequest wr_req;
+        wr_req.route_key = route;
+        wr_req.request_id = NextRequestId("setattr");
+        wr_req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::InodeAttr(),
+            .expected_value = *raw.value().value,
+        });
+        wr_req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::InodeAttr(),
+            .value = EncodeInodeAttr(attr),
+        });
+        auto wr = store_.ConditionalWrite(wr_req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) return attr;
+    }
+    return Status::Error(ErrorCode::kConflict, "contention updating inode attr");
+}
+
+Result<StatFsInfo> MetaEngine::StatFs() {
+    StatFsInfo info;
+    auto next_res = store_.Get(RouteKeys::Super(), MetaKeys::NextIno());
+    if (next_res.ok() && next_res.value().value.has_value()) {
+        std::uint64_t allocated = 0;
+        if (ParseBe64Hex(*next_res.value().value, allocated) && allocated < info.total_inodes) {
+            info.free_inodes = info.total_inodes - allocated;
+        }
+    }
+    return info;
+}
+
+Status MetaEngine::SetXattr(Ino ino, std::string_view name, std::string_view value, int flags) {
+    if (name.empty() || name.size() > 255) {
+        return Status::Error(ErrorCode::kInvalidArgument, "invalid xattr name");
+    }
+    const std::string route = RouteKeys::InoGroup(ino);
+    const std::string key = MetaKeys::Xattr(name);
+
+    backend::ConditionalWriteRequest req;
+    req.route_key = route;
+    req.request_id = NextRequestId("setxattr");
+    req.compares.push_back(backend::KvCompare{
+        .key = MetaKeys::InodeAttr(),
+        .expected_exists = true,
+    });
+    if (flags == 1) {
+        req.compares.push_back(backend::KvCompare{
+            .key = key,
+            .expected_exists = false,
+        });
+    } else if (flags == 2) {
+        req.compares.push_back(backend::KvCompare{
+            .key = key,
+            .expected_exists = true,
+        });
+    }
+    req.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kPut,
+        .key = key,
+        .value = std::string(value),
+    });
+    auto wr = store_.ConditionalWrite(req);
+    if (!wr) return wr.status();
+    if (!wr.value().matched) {
+        if (wr.value().failed_key == MetaKeys::InodeAttr()) {
+            return Status::Error(ErrorCode::kNotFound, "inode not found");
+        }
+        return flags == 1 ? Status::Error(ErrorCode::kAlreadyExists, "xattr already exists")
+                          : Status::Error(ErrorCode::kNotFound, "xattr not found");
+    }
+    return Status::Ok();
+}
+
+Result<std::string> MetaEngine::GetXattr(Ino ino, std::string_view name) {
+    if (name.empty()) {
+        return Status::Error(ErrorCode::kInvalidArgument, "xattr name required");
+    }
+    auto res = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::Xattr(name));
+    if (!res) return res.status();
+    if (!res.value().value.has_value()) {
+        return Status::Error(ErrorCode::kNotFound, "xattr not found");
+    }
+    return *res.value().value;
+}
+
+Status MetaEngine::RemoveXattr(Ino ino, std::string_view name) {
+    if (name.empty()) {
+        return Status::Error(ErrorCode::kInvalidArgument, "xattr name required");
+    }
+    const std::string key = MetaKeys::Xattr(name);
+    backend::ConditionalWriteRequest req;
+    req.route_key = RouteKeys::InoGroup(ino);
+    req.request_id = NextRequestId("rmxattr");
+    req.compares.push_back(backend::KvCompare{
+        .key = key,
+        .expected_exists = true,
+    });
+    req.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kDelete,
+        .key = key,
+    });
+    auto wr = store_.ConditionalWrite(req);
+    if (!wr) return wr.status();
+    if (!wr.value().matched) {
+        return Status::Error(ErrorCode::kNotFound, "xattr not found");
+    }
+    return Status::Ok();
+}
+
+Result<std::vector<std::string>> MetaEngine::ListXattr(Ino ino) {
+    std::vector<std::string> names;
+    std::optional<std::string> cursor;
+    const std::string prefix = MetaKeys::XattrPrefix();
+    while (true) {
+        backend::KvScanRequest scan;
+        scan.route_key = RouteKeys::InoGroup(ino);
+        scan.prefix = prefix;
+        scan.after_key = cursor;
+        scan.limit = 512;
+        auto page = store_.Scan(scan);
+        if (!page) return page.status();
+        for (const auto& kv : page.value().entries) {
+            if (kv.key.size() > prefix.size()) {
+                names.push_back(kv.key.substr(prefix.size()));
+            }
+        }
+        if (!page.value().next_after_key.has_value()) break;
+        cursor = page.value().next_after_key;
+    }
+    return names;
+}
+
+Status MetaEngine::ReplaceExtentsForCompaction(Ino ino,
+                                               Gen expected_next_extent_gen,
+                                               const std::vector<Extent>& old_extents,
+                                               std::vector<Extent> new_extents) {
+    std::vector<Extent> split_new;
+    split_new.reserve(new_extents.size());
+    for (const auto& ext : new_extents) {
+        auto pieces = data::ExtentMap::SplitToLogicalSlots(ext, kLogicalChunkSize);
+        split_new.insert(split_new.end(), std::make_move_iterator(pieces.begin()),
+                         std::make_move_iterator(pieces.end()));
+    }
+    if (old_extents.size() + split_new.size() > 4000U) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "compaction batch exceeds single-RPC mutation limit");
+    }
+
+    const std::string route = RouteKeys::InoGroup(ino);
+    auto raw = store_.Get(route, MetaKeys::InodeAttr());
+    if (!raw) return raw.status();
+    if (!raw.value().value.has_value()) {
+        return Status::Error(ErrorCode::kNotFound, "inode not found");
+    }
+    InodeAttr attr;
+    if (!DecodeInodeAttr(*raw.value().value, attr)) {
+        return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
+    }
+    if (attr.next_extent_gen != expected_next_extent_gen) {
+        return Status::Error(ErrorCode::kConflict,
+                             "concurrent write detected during compaction; retry compaction");
+    }
+
+    const Gen base_gen = attr.next_extent_gen;
+    attr.next_extent_gen += std::max<std::size_t>(1U, split_new.size());
+    attr.ctime_ns = NowNs();
+
+    backend::ConditionalWriteRequest req;
+    req.route_key = route;
+    req.request_id = NextRequestId("compact-ext");
+    req.compares.push_back(backend::KvCompare{
+        .key = MetaKeys::InodeAttr(),
+        .expected_value = *raw.value().value,
+    });
+    req.mutations.push_back(backend::KvMutation{
+        .op = backend::KvMutation::Op::kPut,
+        .key = MetaKeys::InodeAttr(),
+        .value = EncodeInodeAttr(attr),
+    });
+    for (const auto& old_e : old_extents) {
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kDelete,
+            .key = MetaKeys::Extent(old_e.logical_chunk_idx, old_e.commit_gen),
+        });
+    }
+    for (std::size_t i = 0; i < split_new.size(); ++i) {
+        Extent piece = split_new[i];
+        piece.commit_gen = base_gen + i;
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::Extent(piece.logical_chunk_idx, piece.commit_gen),
+            .value = EncodeExtent(piece),
+        });
+    }
+    auto wr = store_.ConditionalWrite(req);
+    if (!wr) return wr.status();
+    if (!wr.value().matched) {
+        return Status::Error(ErrorCode::kConflict, "inode mutated concurrently during compaction");
+    }
+    return Status::Ok();
 }
 
 Result<std::vector<std::uint64_t>> MetaEngine::ListPendingBlobGcs() {

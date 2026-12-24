@@ -149,11 +149,13 @@ private:
     friend class FileWriteSession;
 
     std::uint64_t NextOpSeq() noexcept { return op_seq_.fetch_add(1, std::memory_order_relaxed); }
+    const std::string& InstanceId() const noexcept { return instance_id_; }
 
     meta::MetaEngine& meta_;
     backend::IChunkEngine& chunks_;
     IBufferPool& pool_;
     FileDataOptions opts_;
+    std::string instance_id_;
     std::atomic<std::uint64_t> op_seq_{1};
 };
 

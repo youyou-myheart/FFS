@@ -22,6 +22,35 @@ struct FormatOptions {
     ConsistencyMode default_consistency = ConsistencyMode::kCto;
 };
 
+enum SetAttrMask : std::uint32_t {
+    kSetAttrNone = 0,
+    kSetAttrMode = 1U << 0,
+    kSetAttrUid = 1U << 1,
+    kSetAttrGid = 1U << 2,
+    kSetAttrAtime = 1U << 3,
+    kSetAttrMtime = 1U << 4,
+    kSetAttrSize = 1U << 5,
+};
+
+struct SetAttrRequest {
+    std::uint32_t mask = kSetAttrNone;
+    std::uint32_t mode = 0;
+    std::uint32_t uid = 0;
+    std::uint32_t gid = 0;
+    std::uint64_t atime_ns = 0;
+    std::uint64_t mtime_ns = 0;
+    std::uint64_t size = 0;
+};
+
+struct StatFsInfo {
+    std::uint64_t total_bytes = 1ULL << 50;  // 1 PiB virtual cluster view until FMaster capacity wired
+    std::uint64_t free_bytes = 1ULL << 50;
+    std::uint64_t total_inodes = 1ULL << 32;
+    std::uint64_t free_inodes = 1ULL << 32;
+    std::uint32_t block_size = 65536;
+    std::uint32_t max_name_len = 255;
+};
+
 // Core POSIX metadata state machine built strictly on single-route-key CAS
 // (avoiding cross-shard transactions on all hot paths).
 class MetaEngine {
@@ -31,7 +60,16 @@ public:
     Status Format(const FormatOptions& opts);
 
     Result<InodeAttr> GetAttr(Ino ino);
+    Result<InodeAttr> SetAttr(Ino ino, const SetAttrRequest& req);
+    Result<StatFsInfo> StatFs();
     Result<Dentry> Lookup(Ino parent_ino, std::string_view name);
+
+    // POSIX extended attributes stored under ino:<ino>/x/<name>.
+    // flags: 0 = create/replace, 1 = create-only (EEXIST), 2 = replace-only (ENOENT).
+    Status SetXattr(Ino ino, std::string_view name, std::string_view value, int flags = 0);
+    Result<std::string> GetXattr(Ino ino, std::string_view name);
+    Status RemoveXattr(Ino ino, std::string_view name);
+    Result<std::vector<std::string>> ListXattr(Ino ino);
     Result<std::vector<Dentry>> Readdir(Ino dir_ino);
 
     Result<InodeAttr> Mkdir(Ino parent_ino, std::string_view name, std::uint32_t mode = 0755);
@@ -95,6 +133,12 @@ public:
     // Crash recovery & safe space reclamation for abandoned/unreferenced Segment Blobs.
     Result<std::size_t> RecoverAbandonedSegmentIntents(Ino ino, backend::IChunkEngine& chunks);
     Result<std::size_t> ReclaimUnreferencedSealedSegments(Ino ino);
+    // Atomically swaps old fragmented extents with compacted extents if no concurrent extent
+    // commit occurred (verified via attr.next_extent_gen == expected_next_extent_gen).
+    Status ReplaceExtentsForCompaction(Ino ino,
+                                       Gen expected_next_extent_gen,
+                                       const std::vector<Extent>& old_extents,
+                                       std::vector<Extent> new_extents);
 
     // Inspection & execution helpers for GC worker & verification tests.
     Result<std::vector<std::uint64_t>> ListPendingBlobGcs();

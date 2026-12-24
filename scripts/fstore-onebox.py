@@ -33,6 +33,7 @@ def parse_args():
     parser.add_argument("--fstore-source", type=Path, required=True)
     parser.add_argument("--fstore-build", type=Path, required=True)
     parser.add_argument("--ffs-test-bin", type=Path, required=True)
+    parser.add_argument("--ffs-cli-bin", type=Path, default=None, help="Optional ffs CLI binary to verify live FUSE3 mount")
     parser.add_argument("--output", type=Path, required=True, help="New artifact directory (must not exist)")
     parser.add_argument("--shards", type=int, default=2, help="Metadata pool shard count")
     parser.add_argument("--chunk-bytes", type=int, default=64 * 1024 * 1024, help="Hot space chunk size")
@@ -122,7 +123,7 @@ def main():
                 "heartbeat_interval_ms: 100",
                 "election_timeout_ms: 1000",
                 *(f'meta_endpoints: "{a}"' for a in addresses[:5]),
-                'shards { id: 0 root_chunk_id: "master-root" buckets { begin: 0 end: 1 } }',
+                'shards { id: 0 root_chunk_id: "0000000000000000ff00000000000000" buckets { begin: 0 end: 1 } }',
             ]
         )
         + "\n"
@@ -258,6 +259,71 @@ def main():
         metas[leader_idx].start()
         eventually(lambda: all(s["online"] for s in cluster_state()["servers"]), "FServer rejoin")
         run_stage("recover-after-rejoin")
+
+        # Optional Stage 5: Live Linux FUSE3 kernel mount verification using real `ffs mount`.
+        if args.ffs_cli_bin is not None:
+            ffs_cli = args.ffs_cli_bin.resolve()
+            if not ffs_cli.is_file():
+                raise SystemExit(f"Missing FFS CLI binary: {ffs_cli}")
+            mnt = root / "mnt"
+            mnt.mkdir()
+            fuse_log = root / "fuse-mount.log"
+            fuse_proc = subprocess.Popen(
+                [
+                    str(ffs_cli),
+                    "mount",
+                    "--master",
+                    addresses[5],
+                    "--meta-pool",
+                    "ffs-meta",
+                    "--hot-space",
+                    "ffs-hot",
+                    str(mnt),
+                ],
+                stdout=fuse_log.open("w"),
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                # Wait until FUSE mount appears in /proc/mounts.
+                def mounted():
+                    if fuse_proc.poll() is not None:
+                        raise AssertionError(("ffs mount exited early", fuse_log.read_text()))
+                    return str(mnt) in Path("/proc/mounts").read_text()
+
+                eventually(mounted, "FUSE3 mount ready", timeout=15.0)
+
+                # Execute real Linux kernel POSIX VFS operations through /dev/fuse!
+                (mnt / "fuse-dir-a").mkdir()
+                (mnt / "fuse-dir-b").mkdir()
+                payload = os.urandom(1024 * 1024 + 37)  # 1 MiB + 37 bytes (promotes out of inline!)
+                (mnt / "fuse-dir-a" / "tensor.bin").write_bytes(payload)
+                assert (mnt / "fuse-dir-a" / "tensor.bin").read_bytes() == payload, "FUSE 1MiB readback mismatch"
+                os.chmod(mnt / "fuse-dir-a" / "tensor.bin", 0o600)
+                assert (os.stat(mnt / "fuse-dir-a" / "tensor.bin").st_mode & 0o777) == 0o600, "FUSE chmod mismatch"
+                os.rename(mnt / "fuse-dir-a" / "tensor.bin", mnt / "fuse-dir-b" / "tensor-moved.bin")
+                os.link(mnt / "fuse-dir-b" / "tensor-moved.bin", mnt / "fuse-dir-a" / "tensor-hardlink.bin")
+                os.symlink("/fuse-dir-b/tensor-moved.bin", mnt / "fuse-dir-a" / "latest")
+                assert os.readlink(mnt / "fuse-dir-a" / "latest") == "/fuse-dir-b/tensor-moved.bin"
+                assert (mnt / "fuse-dir-a" / "tensor-hardlink.bin").read_bytes() == payload
+                st_vfs = os.statvfs(mnt)
+                assert st_vfs.f_bsize == 65536
+                os.unlink(mnt / "fuse-dir-a" / "tensor-hardlink.bin")
+                os.unlink(mnt / "fuse-dir-b" / "tensor-moved.bin")
+                os.unlink(mnt / "fuse-dir-a" / "latest")
+                (mnt / "fuse-dir-a").rmdir()
+                (mnt / "fuse-dir-b").rmdir()
+                print("PASS live-fuse3-mount", flush=True)
+            except Exception:
+                print("=== fuse-mount.log ===", flush=True)
+                print(fuse_log.read_text(errors="replace"), flush=True)
+                raise
+            finally:
+                subprocess.run(["fusermount3", "-u", str(mnt)], capture_output=True, timeout=10)
+                try:
+                    fuse_proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    fuse_proc.terminate()
+                    fuse_proc.wait(timeout=5)
 
         print(
             "PASS FFS on real FStore onebox: POSIX semantics, failover, FServer outage, and restartable recovery",

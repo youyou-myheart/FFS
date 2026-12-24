@@ -24,6 +24,8 @@ add_subdirectory(src/backend)
 add_subdirectory(src/data)
 add_subdirectory(src/meta)
 add_subdirectory(src/client)
+add_subdirectory(src/worker)
+add_subdirectory(src/fuse)
 add_subdirectory(src/cli)
 
 include(CTest)

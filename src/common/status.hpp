@@ -29,6 +29,8 @@ enum class ErrorCode : int {
     kChunkFrozen = 1002,
     kChunkFull = 1003,
     kOffsetConflict = 1004,
+    kUnavailable = 1005,
+    kLeaseExpired = 1006,
 };
 
 class Status {
@@ -56,6 +58,10 @@ public:
                 return EIO;
             case ErrorCode::kChunkFull:
                 return ENOSPC;
+            case ErrorCode::kUnavailable:
+                return EAGAIN;
+            case ErrorCode::kLeaseExpired:
+                return ESTALE;
             default:
                 return static_cast<int>(code_);
         }

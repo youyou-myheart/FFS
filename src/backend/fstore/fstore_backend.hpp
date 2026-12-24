@@ -2,6 +2,7 @@
 
 #include "backend/interfaces.hpp"
 
+#include <memory>
 #include <string>
 
 namespace ffsys::backend {
@@ -24,9 +25,11 @@ struct FStoreConfig {
     bool enable_cross_shard_txn_when_available = false;
 };
 
+// Returns true when this binary was built with -DFFS_ENABLE_FSTORE=ON and linked to FStore SDK.
+bool IsFStoreLinked() noexcept;
+
 // Native FStore C++20 SDK adapter (built with -DFFS_ENABLE_FSTORE=ON on Linux).
-// Maps IMetaStore -> chunkstore::meta::DistributedClient and
-// IChunkEngine -> chunkstore::SpaceClient / SpaceChunk.
+// Maps IMetaStore -> chunkstore::meta::DistributedClient.
 class FStoreMetaAdapter final : public IMetaStore {
 public:
     explicit FStoreMetaAdapter(FStoreConfig config);
@@ -45,10 +48,18 @@ public:
                                  std::string_view request_id) override;
     Status RevokeLease(std::string_view route_key, const LeaseGuard& guard) override;
 
+    // Returns the active FMeta shard ID owning route_key (useful for E2E failover scenarios).
+    Result<std::uint32_t> ShardFor(std::string_view route_key);
+
 private:
+    struct Impl;
     FStoreConfig config_;
+    std::unique_ptr<Impl> impl_;
 };
 
+// Native FStore C++20 SDK data-plane adapter.
+// Maps IChunkEngine -> chunkstore::meta::DistributedClient (Pool Blob catalog) +
+// pooled chunkstore::ReplicatedChunkClient (direct parallel FServer Chunk I/O).
 class FStoreChunkAdapter final : public IChunkEngine {
 public:
     explicit FStoreChunkAdapter(FStoreConfig config);
@@ -88,7 +99,9 @@ public:
     Status DeleteBlob(std::uint64_t blob_seq_id) override;
 
 private:
+    struct Impl;
     FStoreConfig config_;
+    std::unique_ptr<Impl> impl_;
 };
 
 }  // namespace ffsys::backend
