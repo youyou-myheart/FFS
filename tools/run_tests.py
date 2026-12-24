@@ -73,7 +73,9 @@ def build_and_run_direct(source: Path, build: Path, suite: str, skip_build: bool
         source / "src/backend/fstore/fstore_backend.cpp",
     ]
     meta_srcs = [source / "src/meta/meta_engine.cpp"]
+    cache_srcs = [source / "src/cache/block_cache.cpp"]
     client_srcs = [source / "src/client/file_data_engine.cpp"]
+    usrbio_srcs = [source / "src/usrbio/usrbio_ring.cpp"]
     worker_srcs = [source / "src/worker/maintenance_worker.cpp"]
     fuse_srcs = [source / "src/fuse/ffs_fuse.cpp"]
 
@@ -83,9 +85,10 @@ def build_and_run_direct(source: Path, build: Path, suite: str, skip_build: bool
         ("test_meta_engine", "unit", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "tests/meta/test_meta_engine.cpp"]),
         ("test_posix_conformance", "integration", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "tests/integration/test_posix_conformance.cpp"]),
         ("test_fault_injection", "integration", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "tests/integration/test_fault_injection.cpp"]),
-        ("test_file_data_engine", "integration", common_srcs + data_srcs + backend_srcs + meta_srcs + client_srcs + [source / "tests/integration/test_file_data_engine.cpp"]),
-        ("test_fuse_and_worker", "integration", common_srcs + data_srcs + backend_srcs + meta_srcs + client_srcs + worker_srcs + fuse_srcs + [source / "tests/integration/test_fuse_and_worker.cpp"]),
-        ("ffs", "cli", common_srcs + data_srcs + backend_srcs + meta_srcs + client_srcs + worker_srcs + fuse_srcs + [source / "src/cli/ffs_cli.cpp"]),
+        ("test_file_data_engine", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + [source / "tests/integration/test_file_data_engine.cpp"]),
+        ("test_fuse_and_worker", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + worker_srcs + fuse_srcs + [source / "tests/integration/test_fuse_and_worker.cpp"]),
+        ("test_cache_and_usrbio", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + usrbio_srcs + [source / "tests/integration/test_cache_and_usrbio.cpp"]),
+        ("ffs", "cli", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + usrbio_srcs + worker_srcs + fuse_srcs + [source / "src/cli/ffs_cli.cpp"]),
         ("ffs_bench", "bench", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "benchmarks/ffs_bench.cpp"]),
     ]
 

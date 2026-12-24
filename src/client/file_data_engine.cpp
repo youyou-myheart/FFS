@@ -94,14 +94,24 @@ Status FileWriteSession::EnsureSegmentCreated() {
 }
 
 Result<backend::AllocatedChunk> FileWriteSession::TakeNextChunk() {
+    auto batch = TakeChunkBatch(1);
+    if (!batch) return batch.status();
+    return std::move(batch.value()[0]);
+}
+
+Result<std::vector<backend::AllocatedChunk>> FileWriteSession::TakeChunkBatch(std::size_t count) {
+    if (count == 0) return std::vector<backend::AllocatedChunk>{};
     if (auto st = EnsureSegmentCreated(); !st) return st;
 
-    if (ready_chunks_.empty()) {
+    while (ready_chunks_.size() < count) {
+        const std::size_t missing = count - ready_chunks_.size();
+        const std::uint32_t batch_n = static_cast<std::uint32_t>(
+            std::min<std::size_t>(1024U, std::max<std::size_t>(opts_.refill_chunks, missing)));
         const std::uint64_t seq = engine_.NextOpSeq();
         const std::string req_id =
             "ffs-refill-seg-" + engine_.InstanceId() + "-" + std::to_string(seq);
         auto more = engine_.chunks_
-                        .AllocateMoreChunksAsync(blob_seq_id_, opts_.refill_chunks, req_id)
+                        .AllocateMoreChunksAsync(blob_seq_id_, batch_n, req_id)
                         .get();
         if (!more) return more.status();
         if (more.value().empty()) {
@@ -113,9 +123,56 @@ Result<backend::AllocatedChunk> FileWriteSession::TakeNextChunk() {
         }
     }
 
-    backend::AllocatedChunk ch = std::move(ready_chunks_.front());
-    ready_chunks_.pop_front();
-    return ch;
+    std::vector<backend::AllocatedChunk> out;
+    out.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        out.push_back(std::move(ready_chunks_.front()));
+        ready_chunks_.pop_front();
+    }
+    return out;
+}
+
+Result<Extent> FileWriteSession::WritePayloadToChunk(const backend::AllocatedChunk& ch,
+                                                     std::uint64_t file_offset,
+                                                     std::span<const std::byte> payload) {
+    if (auto st = engine_.chunks_.CreateChunkAsync(ch).get(); !st) {
+        return st;
+    }
+    std::uint64_t written = 0;
+    while (written < payload.size()) {
+        const std::size_t take = std::min<std::size_t>(
+            engine_.opts_.max_rpc_bytes, payload.size() - static_cast<std::size_t>(written));
+        BufferHandle buf = engine_.pool_.Allocate(take);
+        std::memcpy(buf.data(), payload.data() + written, take);
+        auto app = engine_.chunks_.AppendAsync(ch.chunk_id, written, std::move(buf)).get();
+        if (!app) return app.status();
+        written += take;
+    }
+
+    ChunkState final_state = ChunkState::kOpen;
+    if (engine_.opts_.freeze_on_commit) {
+        auto frz = engine_.chunks_.FreezeChunkAsync(ch.chunk_id, payload.size()).get();
+        if (!frz) return frz.status();
+        final_state = ChunkState::kFrozen;
+    } else {
+        auto synced = engine_.chunks_.SyncChunkAsync(ch.chunk_id, payload.size()).get();
+        if (!synced) return synced.status();
+    }
+
+    return Extent{
+        .file_offset = file_offset,
+        .length = payload.size(),
+        .commit_gen = 0,
+        .chunk_id = ch.chunk_id,
+        .chunk_offset = 0,
+        .blob_seq_id = ch.blob_seq_id,
+        .space_id = ch.space_id,
+        .state = final_state,
+        .crc32c = 0,
+        .packed = false,
+        .is_hole = false,
+        .logical_chunk_idx = file_offset / kLogicalChunkSize,
+    };
 }
 
 Result<Extent> FileWriteSession::WriteSlotPayload(std::uint64_t file_offset,
@@ -302,7 +359,12 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
     }
 
     // Layer 1 (1:W File-Writer Segment Blob): Split write along fixed 64 MiB logical chunk slots.
-    std::vector<Extent> committed_extents;
+    struct SlotSlice {
+        std::uint64_t file_offset = 0;
+        std::size_t data_pos = 0;
+        std::size_t length = 0;
+    };
+    std::vector<SlotSlice> slices;
     std::uint64_t cur_off = offset;
     std::size_t data_pos = 0;
     while (data_pos < data.size()) {
@@ -310,12 +372,47 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
         const std::uint64_t slot_end = (slot_idx + 1) * kLogicalChunkSize;
         const std::size_t take = static_cast<std::size_t>(
             std::min<std::uint64_t>(data.size() - data_pos, slot_end - cur_off));
-
-        auto ext_res = WriteSlotPayload(cur_off, data.subspan(data_pos, take));
-        if (!ext_res) return ext_res.status();
-        committed_extents.push_back(std::move(ext_res.value()));
+        slices.push_back(SlotSlice{.file_offset = cur_off, .data_pos = data_pos, .length = take});
         cur_off += take;
         data_pos += take;
+    }
+
+    std::vector<Extent> committed_extents;
+    committed_extents.reserve(slices.size());
+    if (slices.size() > 1 && !opts_.pack_writes_in_open_chunk) {
+        // Concurrent cross-stripe write pipeline: preallocate chunks in one batch and fan out
+        // parallel chunk writes across all target FServers simultaneously!
+        auto batch_chunks = TakeChunkBatch(slices.size());
+        if (!batch_chunks) return batch_chunks.status();
+
+        std::vector<AsyncTask<Result<Extent>>> tasks;
+        tasks.reserve(slices.size());
+        for (std::size_t i = 0; i < slices.size(); ++i) {
+            const auto& sl = slices[i];
+            const auto ch = batch_chunks.value()[i];
+            auto sub = data.subspan(sl.data_pos, sl.length);
+            tasks.push_back(AsyncExecutor::Default().Submit(
+                [this, ch, off = sl.file_offset, sub]() {
+                    return WritePayloadToChunk(ch, off, sub);
+                }));
+        }
+
+        for (std::size_t i = 0; i < tasks.size(); ++i) {
+            auto res = tasks[i].get();
+            if (!res) {
+                // Fail-Fast Chunk Rolling fallback on the single failed stripe.
+                const auto& sl = slices[i];
+                res = WriteSlotPayload(sl.file_offset, data.subspan(sl.data_pos, sl.length));
+                if (!res) return res.status();
+            }
+            committed_extents.push_back(std::move(res.value()));
+        }
+    } else {
+        for (const auto& sl : slices) {
+            auto ext_res = WriteSlotPayload(sl.file_offset, data.subspan(sl.data_pos, sl.length));
+            if (!ext_res) return ext_res.status();
+            committed_extents.push_back(std::move(ext_res.value()));
+        }
     }
 
     if (detached_commit_gen != 0) {
@@ -368,8 +465,9 @@ Status FileWriteSession::Close() {
 FileDataEngine::FileDataEngine(meta::MetaEngine& meta,
                                backend::IChunkEngine& chunks,
                                IBufferPool& pool,
-                               FileDataOptions opts)
-    : meta_(meta), chunks_(chunks), pool_(pool), opts_(opts) {
+                               FileDataOptions opts,
+                               cache::BlockCache* cache)
+    : meta_(meta), chunks_(chunks), pool_(pool), opts_(opts), cache_(cache) {
     static std::atomic<std::uint64_t> g_engine_seq{1};
     const auto now_ns = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -444,24 +542,67 @@ Result<BufferHandle> FileDataEngine::Read(Ino ino, std::uint64_t offset, std::si
     if (!exts) return exts.status();
     const auto segs = ExtentMap::ResolveRead(exts.value(), offset, actual_len, attr.size);
 
-    // Launch concurrent async chunk reads across all non-hole segments.
+    // Launch concurrent async chunk reads across all non-hole segments, serving immutable
+    // Frozen/Sealed blocks directly from L1 DRAM / L2 NVMe BlockCache when attached!
     struct PendingRead {
         std::size_t dst_offset = 0;
         std::size_t len = 0;
+        std::string chunk_id;
+        std::uint64_t chunk_offset = 0;
+        std::uint64_t block_idx = 0;
+        bool cacheable = false;
         AsyncTask<Result<backend::ChunkReadResult>> task;
     };
     std::vector<PendingRead> pending;
+    const std::size_t cache_blk_bytes = cache_ ? cache_->BlockBytes() : 0;
+
     for (const auto& seg : segs) {
         if (seg.is_hole) continue;  // Output buffer is already zero-initialized.
+        const bool is_immutable = (seg.chunk_state != ChunkState::kOpen);
         std::uint64_t sub_off = 0;
         while (sub_off < seg.length) {
-            const std::size_t take = static_cast<std::size_t>(
+            const std::uint64_t chunk_pos = seg.chunk_offset + sub_off;
+            std::size_t take = static_cast<std::size_t>(
                 std::min<std::uint64_t>(opts_.max_rpc_bytes, seg.length - sub_off));
-            const std::size_t dst_pos = static_cast<std::size_t>((seg.file_offset - offset) + sub_off);
+
+            if (cache_ != nullptr && is_immutable && cache_blk_bytes > 0) {
+                const std::uint64_t blk_idx = chunk_pos / cache_blk_bytes;
+                const std::uint64_t blk_end = (blk_idx + 1) * cache_blk_bytes;
+                take = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(take, blk_end - chunk_pos));
+                const std::size_t dst_pos =
+                    static_cast<std::size_t>((seg.file_offset - offset) + sub_off);
+
+                if (auto hit = cache_->Get(seg.chunk_id, blk_idx, chunk_pos, take); hit.has_value()) {
+                    const std::size_t rel = static_cast<std::size_t>(chunk_pos - hit->chunk_offset);
+                    std::memcpy(out.data() + dst_pos, hit->bytes->data() + rel, take);
+                    sub_off += take;
+                    continue;
+                }
+
+                pending.push_back(PendingRead{
+                    .dst_offset = dst_pos,
+                    .len = take,
+                    .chunk_id = seg.chunk_id,
+                    .chunk_offset = chunk_pos,
+                    .block_idx = blk_idx,
+                    .cacheable = true,
+                    .task = chunks_.ReadChunkAsync(seg.chunk_id, chunk_pos, take, pool_),
+                });
+                sub_off += take;
+                continue;
+            }
+
+            const std::size_t dst_pos =
+                static_cast<std::size_t>((seg.file_offset - offset) + sub_off);
             pending.push_back(PendingRead{
                 .dst_offset = dst_pos,
                 .len = take,
-                .task = chunks_.ReadChunkAsync(seg.chunk_id, seg.chunk_offset + sub_off, take, pool_),
+                .chunk_id = seg.chunk_id,
+                .chunk_offset = chunk_pos,
+                .block_idx = 0,
+                .cacheable = false,
+                .task = chunks_.ReadChunkAsync(seg.chunk_id, chunk_pos, take, pool_),
             });
             sub_off += take;
         }
@@ -474,8 +615,35 @@ Result<BufferHandle> FileDataEngine::Read(Ino ino, std::uint64_t offset, std::si
             return Status::Error(ErrorCode::kIoError, "short chunk read");
         }
         std::memcpy(out.data() + pr.dst_offset, res.value().data.data(), pr.len);
+        if (pr.cacheable && cache_ != nullptr) {
+            cache_->Put(pr.chunk_id, pr.block_idx, pr.chunk_offset,
+                        std::span<const std::byte>(res.value().data.data(), pr.len));
+        }
     }
     return out;
+}
+
+Result<std::uint64_t> FileDataEngine::WarmupFile(Ino ino) {
+    if (cache_ == nullptr) {
+        return Status::Error(ErrorCode::kInvalidArgument, "block cache not configured");
+    }
+    auto attr = meta_.GetAttr(ino);
+    if (!attr) return attr.status();
+    if (attr.value().type != FileType::kRegular || attr.value().size == 0) {
+        return std::uint64_t{0};
+    }
+    const std::size_t step = std::min<std::size_t>(opts_.max_rpc_bytes, cache_->BlockBytes() * 4);
+    std::uint64_t off = 0;
+    std::uint64_t warmed = 0;
+    while (off < attr.value().size) {
+        const std::size_t take = static_cast<std::size_t>(
+            std::min<std::uint64_t>(step, attr.value().size - off));
+        auto buf = Read(ino, off, take);
+        if (!buf) return buf.status();
+        warmed += buf.value().size();
+        off += take;
+    }
+    return warmed;
 }
 
 Result<std::string> FileDataEngine::ReadString(Ino ino, std::uint64_t offset, std::size_t length) {

@@ -7,9 +7,11 @@ target_include_directories(ffs PRIVATE
 target_link_libraries(ffs PRIVATE
     ffs_common
     ffs_backend
+    ffs_cache
     ffs_data
     ffs_meta
     ffs_client
+    ffs_usrbio
     ffs_worker
     ffs_fuse
 )

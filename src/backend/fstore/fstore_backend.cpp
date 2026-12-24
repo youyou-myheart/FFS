@@ -737,4 +737,49 @@ Status FStoreChunkAdapter::DeleteBlob(std::uint64_t) {
 
 #endif
 
+AsyncTask<Status> FStoreChunkAdapter::CreateChunkAsync(AllocatedChunk chunk) {
+    return AsyncExecutor::Default().Submit(
+        [this, ch = std::move(chunk)]() { return CreateChunk(ch); });
+}
+
+AsyncTask<Result<std::uint64_t>> FStoreChunkAdapter::AppendAsync(
+    std::string chunk_id,
+    std::uint64_t offset,
+    BufferHandle data,
+    std::uint32_t wait_timeout_ms) {
+    return AsyncExecutor::Default().Submit(
+        [this, cid = std::move(chunk_id), offset, buf = std::move(data), wait_timeout_ms]() {
+            return Append(cid, offset, buf, wait_timeout_ms);
+        });
+}
+
+AsyncTask<Result<std::uint64_t>> FStoreChunkAdapter::SyncChunkAsync(
+    std::string chunk_id,
+    std::optional<std::uint64_t> expected_length) {
+    return AsyncExecutor::Default().Submit(
+        [this, cid = std::move(chunk_id), expected_length]() {
+            return SyncChunk(cid, expected_length);
+        });
+}
+
+AsyncTask<Result<std::uint64_t>> FStoreChunkAdapter::FreezeChunkAsync(
+    std::string chunk_id,
+    std::uint64_t expected_length) {
+    return AsyncExecutor::Default().Submit(
+        [this, cid = std::move(chunk_id), expected_length]() {
+            return FreezeChunk(cid, expected_length);
+        });
+}
+
+AsyncTask<Result<ChunkReadResult>> FStoreChunkAdapter::ReadChunkAsync(
+    std::string chunk_id,
+    std::uint64_t offset,
+    std::size_t length,
+    IBufferPool& pool) {
+    return AsyncExecutor::Default().Submit(
+        [this, cid = std::move(chunk_id), offset, length, &pool]() {
+            return ReadChunk(cid, offset, length, pool);
+        });
+}
+
 }  // namespace ffsys::backend

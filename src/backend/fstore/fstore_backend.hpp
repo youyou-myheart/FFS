@@ -98,6 +98,22 @@ public:
                                       IBufferPool& pool) override;
     Status DeleteBlob(std::uint64_t blob_seq_id) override;
 
+    // True concurrent async data-plane overrides (fan out across FServer replicas via AsyncExecutor).
+    AsyncTask<Status> CreateChunkAsync(AllocatedChunk chunk) override;
+    AsyncTask<Result<std::uint64_t>> AppendAsync(std::string chunk_id,
+                                                 std::uint64_t offset,
+                                                 BufferHandle data,
+                                                 std::uint32_t wait_timeout_ms = 1000) override;
+    AsyncTask<Result<std::uint64_t>> SyncChunkAsync(
+        std::string chunk_id,
+        std::optional<std::uint64_t> expected_length = std::nullopt) override;
+    AsyncTask<Result<std::uint64_t>> FreezeChunkAsync(std::string chunk_id,
+                                                      std::uint64_t expected_length) override;
+    AsyncTask<Result<ChunkReadResult>> ReadChunkAsync(std::string chunk_id,
+                                                      std::uint64_t offset,
+                                                      std::size_t length,
+                                                      IBufferPool& pool) override;
+
 private:
     struct Impl;
     FStoreConfig config_;

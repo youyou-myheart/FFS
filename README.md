@@ -27,10 +27,10 @@ FFS/
 │   ├── backend/           IMetaStore / IChunkEngine 抽象、内存参考后端与 FStore 适配层
 │   ├── data/              Lustre PFL 渐进条带路由引擎、Log-Structured Extent 区间解析引擎
 │   ├── meta/              无跨 Shard 事务的 POSIX 元数据状态机与目录/Inode 管理
-│   ├── cache/             (M2) L1 DRAM + L2 本地 NVMe Frozen 块缓存 + L3 P2P 缓存
-│   ├── client/            端到端 FileDataEngine + FileWriteSession（0 Blob Inline / 1:W Segment Blob / 批量预分配）
+│   ├── cache/             两级不可变 Frozen 块缓存（16 分片 L1 DRAM LRU + L2 本地 NVMe 原子持久化 + Warmup）
+│   ├── client/            端到端 FileDataEngine + FileWriteSession（0 Blob Inline / 1:W Segment Blob / 跨槽并发条带写）
 │   ├── fuse/              FUSE3 低层异步挂载前端（FuseFrontend + libfuse3 绑定，支持真机挂载）
-│   ├── usrbio/            (M2) 共享内存 RingBuffer 零拷贝通道
+│   ├── usrbio/            共享内存无锁 SQ/CQ RingBuffer 零拷贝通道（UsrbioChannel / UsrbioServer / UsrbioClient）
 │   ├── intercept/         (M2) LD_PRELOAD 透明加速库
 │   ├── mpi/               (M3) MPI-IO ROMIO ADIO 驱动
 │   ├── worker/            后台维护引擎 MaintenanceWorker（Intent 恢复 / 单文件 Compaction / 物理 DeleteBlob GC）

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "backend/interfaces.hpp"
+#include "cache/block_cache.hpp"
 #include "common/buffer_pool.hpp"
 #include "common/status.hpp"
 #include "common/types.hpp"
@@ -89,6 +90,10 @@ public:
 private:
     Status EnsureSegmentCreated();
     Result<backend::AllocatedChunk> TakeNextChunk();
+    Result<std::vector<backend::AllocatedChunk>> TakeChunkBatch(std::size_t count);
+    Result<Extent> WritePayloadToChunk(const backend::AllocatedChunk& initial_chunk,
+                                       std::uint64_t file_offset,
+                                       std::span<const std::byte> payload);
     Result<Extent> WriteSlotPayload(std::uint64_t file_offset,
                                     std::span<const std::byte> payload);
 
@@ -119,7 +124,14 @@ public:
     FileDataEngine(meta::MetaEngine& meta,
                    backend::IChunkEngine& chunks,
                    IBufferPool& pool,
-                   FileDataOptions opts = {});
+                   FileDataOptions opts = {},
+                   cache::BlockCache* cache = nullptr);
+
+    void SetBlockCache(cache::BlockCache* cache) noexcept { cache_ = cache; }
+    cache::BlockCache* BlockCache() const noexcept { return cache_; }
+
+    // Preloads all Frozen blocks of a file into L1/L2 cache (implements `ffs cache warmup`).
+    Result<std::uint64_t> WarmupFile(Ino ino);
 
     // Opens a dedicated single-writer Segment Blob session for this file (recommended for
     // multi-write streams and N-to-1 parallel GPU ranks: 1 writer = 1 Segment Blob).
@@ -155,6 +167,7 @@ private:
     backend::IChunkEngine& chunks_;
     IBufferPool& pool_;
     FileDataOptions opts_;
+    cache::BlockCache* cache_ = nullptr;
     std::string instance_id_;
     std::atomic<std::uint64_t> op_seq_{1};
 };

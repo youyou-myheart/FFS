@@ -267,6 +267,9 @@ def main():
                 raise SystemExit(f"Missing FFS CLI binary: {ffs_cli}")
             mnt = root / "mnt"
             mnt.mkdir()
+            fuse_cache_dir = root / "fuse-l2-cache"
+            fuse_cache_dir.mkdir()
+            fuse_usrbio_shm = root / "fuse-usrbio.shm"
             fuse_log = root / "fuse-mount.log"
             fuse_proc = subprocess.Popen(
                 [
@@ -278,6 +281,10 @@ def main():
                     "ffs-meta",
                     "--hot-space",
                     "ffs-hot",
+                    "--cache-dir",
+                    str(fuse_cache_dir),
+                    "--usrbio-shm",
+                    str(fuse_usrbio_shm),
                     str(mnt),
                 ],
                 stdout=fuse_log.open("w"),

@@ -1,12 +1,16 @@
 #include "backend/fstore/fstore_backend.hpp"
+#include "cache/block_cache.hpp"
 #include "client/file_data_engine.hpp"
 #include "common/buffer_pool.hpp"
 #include "common/encoding.hpp"
 #include "fuse/ffs_fuse.hpp"
 #include "meta/meta_engine.hpp"
+#include "usrbio/usrbio_ring.hpp"
 #include "worker/maintenance_worker.hpp"
 
+#include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
@@ -41,10 +45,15 @@ std::string Pattern(char ch, std::size_t len) {
 }
 
 int RunPosixAcceptance(ffsys::backend::FStoreMetaAdapter& meta_store,
-                       ffsys::backend::FStoreChunkAdapter& chunk_engine) {
+                       ffsys::backend::FStoreChunkAdapter& chunk_engine,
+                       const std::string& artifacts_dir) {
     ffsys::AlignedBufferPool pool(4096);
     ffsys::meta::MetaEngine meta(meta_store, "e2e-stage1");
-    ffsys::data::FileDataEngine data(meta, chunk_engine, pool);
+    ffsys::cache::BlockCacheOptions copts;
+    copts.block_bytes = 256 * 1024;
+    copts.l2_cache_dir = artifacts_dir + "/l2-cache";
+    ffsys::cache::BlockCache cache(copts);
+    ffsys::data::FileDataEngine data(meta, chunk_engine, pool, {}, &cache);
     ffsys::worker::MaintenanceWorker worker(meta, chunk_engine, data);
     ffsys::fuse::FuseFrontend fuse(meta, data, &worker);
 
@@ -99,7 +108,68 @@ int RunPosixAcceptance(ffsys::backend::FStoreMetaAdapter& meta_store,
                 std::string(4096, 'X') + std::string(4096, 'Y') + std::string(4096, 'Z'),
             "compacted bytes intact on real FStore");
 
-    std::cout << "PASS stage posix-acceptance on real FStore\n";
+    // 4. M2 HPC Verification on real FStore:
+    //    - Cross-slot concurrent striped write (crossing Slot 0 & Slot 1 in parallel!)
+    //    - L1/L2 Frozen cache warmup & cold-L1 restart hit latency
+    //    - USRBIO shared-memory zero-copy ring read/write
+    auto hpc_file = meta.Create(dir_b.value().ino, "hpc-striped.pt", 0644);
+    Require(hpc_file.ok(), "create hpc-striped.pt");
+    const std::uint64_t cross_off = ffsys::kLogicalChunkSize - 131072ULL;
+    const std::string cross_payload = Pattern('H', 512 * 1024);  // 512 KiB across Slot 0 & Slot 1
+    {
+        auto w = data.OpenWriteSession(hpc_file.value().ino, "hpc-stripe-writer");
+        Require(w->WriteString(cross_off, cross_payload).ok(), "cross-slot concurrent write on real FStore");
+        Require(w->Close().ok(), "close striped writer");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto cold = data.ReadString(hpc_file.value().ino, cross_off, cross_payload.size());
+    const auto t1 = std::chrono::steady_clock::now();
+    Require(cold.ok() && cold.value() == cross_payload, "cold cross-slot readback exact");
+
+    auto warm = data.ReadString(hpc_file.value().ino, cross_off, cross_payload.size());
+    const auto t2 = std::chrono::steady_clock::now();
+    Require(warm.ok() && warm.value() == cross_payload, "L1 cached readback exact");
+
+    cache.ClearL1();
+    auto l2_hit = data.ReadString(hpc_file.value().ino, cross_off, cross_payload.size());
+    const auto t3 = std::chrono::steady_clock::now();
+    Require(l2_hit.ok() && l2_hit.value() == cross_payload, "L2 NVMe cached readback exact");
+    const auto cstats = cache.Stats();
+    Require(cstats.l1_hits >= 2 && cstats.l2_hits >= 2, "L1 and L2 cache hits recorded on real FStore");
+
+    // USRBIO zero-copy shared-memory channel against real FStore!
+    auto u_srv_ch = ffsys::usrbio::UsrbioChannel::Create(artifacts_dir + "/e2e-usrbio.shm", 64,
+                                                         2 * 1024 * 1024);
+    Require(u_srv_ch.ok(), "create e2e USRBIO channel");
+    auto u_cli_ch = ffsys::usrbio::UsrbioChannel::Attach(artifacts_dir + "/e2e-usrbio.shm");
+    Require(u_cli_ch.ok(), "attach e2e USRBIO client");
+    ffsys::usrbio::UsrbioServer u_srv(u_srv_ch.value(), data);
+    ffsys::usrbio::UsrbioClient u_cli(u_cli_ch.value());
+    u_srv.Start();
+    Require(u_cli.Submit(ffsys::usrbio::UsrbioSqe{
+                             .user_data = 42,
+                             .op = ffsys::usrbio::UsrbioOp::kRead,
+                             .ino = hpc_file.value().ino,
+                             .file_offset = cross_off,
+                             .length = cross_payload.size(),
+                             .buf_offset = 0,
+                         })
+                .ok(),
+            "USRBIO submit read");
+    auto ucqe = u_cli.WaitOne(42);
+    Require(ucqe.ok() && ucqe.value().status_code == 0 &&
+                ucqe.value().bytes_transferred == cross_payload.size(),
+            "USRBIO read CQE OK on real FStore");
+    std::string u_got(reinterpret_cast<const char*>(u_cli.DataBuffer().data()), cross_payload.size());
+    Require(u_got == cross_payload, "USRBIO zero-copy payload exact on real FStore");
+    u_srv.Stop();
+
+    const auto cold_us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+    const auto l1_us = std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
+    const auto l2_us = std::chrono::duration_cast<std::chrono::microseconds>(t3 - t2).count();
+    std::cout << "PASS stage posix-acceptance on real FStore (512KiB cold=" << cold_us
+              << "us L1=" << l1_us << "us L2=" << l2_us << "us l1_hits=" << cstats.l1_hits
+              << " l2_hits=" << cstats.l2_hits << " usrbio_ops=" << u_srv.CompletedOps() << ")\n";
     return 0;
 }
 
@@ -228,7 +298,7 @@ int main(int argc, char** argv) {
     ffsys::backend::FStoreChunkAdapter chunk_engine(cfg);
 
     if (stage == "posix-acceptance") {
-        return RunPosixAcceptance(meta_store, chunk_engine);
+        return RunPosixAcceptance(meta_store, chunk_engine, artifacts);
     }
     if (stage == "write-before-crash") {
         return RunWriteBeforeCrash(meta_store, chunk_engine, artifacts);
