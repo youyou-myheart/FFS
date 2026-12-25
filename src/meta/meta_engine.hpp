@@ -280,10 +280,15 @@ private:
         Dentry dentry;
         std::uint64_t expires_ns = 0;
     };
+    struct CachedExtentsEntry {
+        std::vector<Extent> extents;
+        std::uint64_t expires_ns = 0;
+    };
     mutable std::mutex meta_cache_mu_;
     MetaCacheOptions meta_cache_opts_;
     std::unordered_map<Ino, CachedAttrEntry> inode_cache_;
     std::unordered_map<std::string, CachedDentryEntry> dentry_cache_;
+    std::unordered_map<Ino, std::unordered_map<std::uint64_t, CachedExtentsEntry>> extent_cache_;
     std::atomic<std::uint64_t> meta_attr_hits_{0};
     std::atomic<std::uint64_t> meta_attr_misses_{0};
     std::atomic<std::uint64_t> meta_dentry_hits_{0};

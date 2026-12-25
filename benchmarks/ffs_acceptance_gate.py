@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FFS multi-round throughput and tail-latency acceptance gate.
+"""FFS multi-round throughput, tail-latency, and optimization-speedup acceptance gate.
 
 Modeled after FStore's fha_rpc_gate.py:
 - Supports both in-memory core engine gate (--profile memory) and real FStore
@@ -7,9 +7,11 @@ Modeled after FStore's fha_rpc_gate.py:
 - Runs >= 3 rounds (default 5) with shuffled workload ordering per round.
 - Never overwrites an existing output directory.
 - Persists full per-round raw.json and aggregated summary.json (including
-  median/min/max ops/s, bytes/s, p50/p99 latency, error counts, and optional cgroup CPU).
-- Passes ONLY when EVERY round has zero errors AND median ops/s meets or
-  exceeds the explicit acceptance floor for every workload.
+  median/min/max ops/s, MB/s, p50/p99 latency, error counts, cgroup CPU, and
+  explicit optimization speedup admission checks).
+- Passes ONLY when EVERY round has zero errors, EVERY workload meets its
+  absolute throughput floor, AND EVERY optimization speedup gate meets its
+  minimum multiplier!
 """
 
 import argparse
@@ -23,6 +25,9 @@ import subprocess
 # (mode, concurrency, ops_per_thread, payload_bytes, min_median_ops_per_sec)
 MEMORY_CASES = [
     ("lookup", 4, 4000, 0, 50000),
+    ("lookup_cached", 4, 8000, 0, 100000),
+    ("getattr", 4, 4000, 0, 50000),
+    ("getattr_cached", 4, 8000, 0, 100000),
     ("create", 4, 1000, 0, 10000),
     ("dir_split_create", 4, 500, 0, 5000),
     ("rename_cross", 4, 500, 0, 5000),
@@ -30,18 +35,36 @@ MEMORY_CASES = [
     ("extent_scan", 4, 3000, 0, 30000),
     ("chunk_io", 4, 1000, 4096, 15000),
     ("file_read_l1", 4, 2000, 65536, 15000),
+    ("file_read_l1_cached", 4, 2000, 65536, 20000),
     ("usrbio_read", 4, 500, 65536, 2000),
 ]
 
-# Conservative real-FStore multi-process onebox floors (actual network bRPC + FHA consensus).
+# Real-FStore multi-process 10-node cluster admission cases (network bRPC + FHA consensus).
 FSTORE_CASES = [
     ("lookup", 4, 100, 0, 200),
+    ("lookup_cached", 4, 5000, 0, 50000),
+    ("getattr", 4, 100, 0, 200),
+    ("getattr_cached", 4, 5000, 0, 50000),
     ("create", 4, 30, 0, 30),
     ("dir_split_create", 4, 30, 0, 30),
     ("file_write", 2, 10, 65536, 10),
     ("file_read_cold", 4, 20, 65536, 30),
     ("file_read_l1", 4, 200, 65536, 500),
+    ("file_read_l1_cached", 4, 400, 65536, 5000),
     ("usrbio_read", 2, 80, 65536, 200),
+]
+
+# (name, baseline_case, optimized_case, min_speedup_x)
+MEMORY_SPEEDUP_GATES = [
+    ("meta_cache_lookup_speedup", "lookup-4-0", "lookup_cached-4-0", 1.2),
+    ("meta_cache_getattr_speedup", "getattr-4-0", "getattr_cached-4-0", 1.2),
+]
+
+FSTORE_SPEEDUP_GATES = [
+    ("meta_cache_lookup_speedup", "lookup-4-0", "lookup_cached-4-0", 10.0),
+    ("meta_cache_getattr_speedup", "getattr-4-0", "getattr_cached-4-0", 10.0),
+    ("l1_block_cache_speedup", "file_read_cold-4-65536", "file_read_l1-4-65536", 1.2),
+    ("l1_plus_meta_cache_speedup", "file_read_cold-4-65536", "file_read_l1_cached-4-65536", 5.0),
 ]
 
 
@@ -57,8 +80,9 @@ def read_cpu_stat():
     return out
 
 
-def summarize(rows, cases, rounds, scope):
+def summarize(rows, cases, speedup_gates, rounds, scope):
     results = []
+    by_case = {}
     for mode, concurrency, _, payload, target in cases:
         name = f"{mode}-{concurrency}-{payload}"
         entry = {"case": name, "target_ops_per_second": target}
@@ -85,9 +109,41 @@ def summarize(rows, cases, rounds, scope):
                 entry["current"]["ops_per_second"] / entry["baseline"]["ops_per_second"], 4
             )
         results.append(entry)
+        by_case[name] = entry
+
+    speedup_checks = []
+    for gname, base_case, opt_case, min_x in speedup_gates:
+        b = by_case.get(base_case, {}).get("current", {})
+        o = by_case.get(opt_case, {}).get("current", {})
+        b_ops = b.get("ops_per_second", 0.0)
+        o_ops = o.get("ops_per_second", 0.0)
+        ratio = round(o_ops / b_ops, 2) if b_ops > 0 else 0.0
+        b_p50 = b.get("p50_us")
+        o_p50 = o.get("p50_us")
+        lat_red_pct = (
+            round((1.0 - (o_p50 / b_p50)) * 100.0, 2)
+            if (b_p50 and b_p50 > 0 and o_p50 is not None)
+            else None
+        )
+        speedup_checks.append(
+            {
+                "gate": gname,
+                "baseline_case": base_case,
+                "optimized_case": opt_case,
+                "baseline_ops_per_second": b_ops,
+                "optimized_ops_per_second": o_ops,
+                "speedup_x": ratio,
+                "baseline_p50_us": b_p50,
+                "optimized_p50_us": o_p50,
+                "p50_latency_reduction_pct": lat_red_pct,
+                "min_speedup_x": min_x,
+                "passed": ratio >= min_x,
+            }
+        )
 
     all_ok = (
         all(r.get("passed", False) for r in results)
+        and all(s.get("passed", False) for s in speedup_checks)
         and all(r["returncode"] == 0 and r.get("errors", 1) == 0 for r in rows)
     )
     return {
@@ -95,6 +151,7 @@ def summarize(rows, cases, rounds, scope):
         "rounds": rounds,
         "scope": scope,
         "results": results,
+        "speedup_checks": speedup_checks,
     }
 
 
@@ -116,6 +173,7 @@ def main():
         parser.error("--profile fstore requires --master")
 
     cases = MEMORY_CASES if args.profile == "memory" else FSTORE_CASES
+    speedup_gates = MEMORY_SPEEDUP_GATES if args.profile == "memory" else FSTORE_SPEEDUP_GATES
     scope = (
         "ffs_core_in_memory_reference_backend"
         if args.profile == "memory"
@@ -173,7 +231,7 @@ def main():
                 (args.output / "raw.json").write_text(json.dumps(rows, indent=2) + "\n")
                 print(json.dumps(row), flush=True)
 
-    summary = summarize(rows, cases, args.rounds, scope)
+    summary = summarize(rows, cases, speedup_gates, args.rounds, scope)
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(json.dumps(summary, indent=2))
     return 0 if summary["passed"] else 1

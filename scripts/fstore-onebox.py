@@ -33,9 +33,11 @@ import json
 import os
 from pathlib import Path
 import random
+import socket
 import subprocess
 import sys
 import time
+import urllib.request
 
 
 def parse_args():
@@ -131,11 +133,11 @@ def run_cross_process_lock_test(path_a: Path, path_b: Path):
             sys.executable,
             "-c",
             (
-                "import fcntl, os, sys; "
-                "fd = os.open(sys.argv[1], os.O_RDWR); "
-                "fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 2048, 1024); "
-                "fcntl.lockf(fd, fcntl.LOCK_UN, 2048, 1024); "
-                "os.close(fd)"
+                "import fcntl, os, sys\n"
+                "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+                "fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB, 2048, 1024)\n"
+                "fcntl.lockf(fd, fcntl.LOCK_UN, 2048, 1024)\n"
+                "os.close(fd)\n"
             ),
             str(path_b),
         ],
@@ -144,6 +146,67 @@ def run_cross_process_lock_test(path_a: Path, path_b: Path):
         timeout=15,
     )
     assert probe2.returncode == 0, f"lock re-acquire after release failed: {probe2.stderr}"
+
+    # Blocking F_SETLKW test: hold lock on mnt-a, start blocking waiter on mnt-b, release after 80ms!
+    fd_a2 = os.open(str(path_a), os.O_RDWR)
+    fcntl.lockf(fd_a2, fcntl.LOCK_EX | fcntl.LOCK_NB, 4096, 0)
+    waiter = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import fcntl, os, sys\n"
+                "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+                "fcntl.lockf(fd, fcntl.LOCK_EX, 4096, 0)\n"
+                "fcntl.lockf(fd, fcntl.LOCK_UN, 4096, 0)\n"
+                "os.close(fd)\n"
+            ),
+            str(path_b),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    time.sleep(0.08)
+    assert waiter.poll() is None, "blocking F_SETLKW waiter should still be blocked while lock is held"
+    fcntl.lockf(fd_a2, fcntl.LOCK_UN, 4096, 0)
+    os.close(fd_a2)
+    out_w, err_w = waiter.communicate(timeout=10)
+    assert waiter.returncode == 0, f"blocking F_SETLKW waiter failed: {out_w} {err_w}"
+
+
+def pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def verify_live_m4_m5_fuse(mnt_a: Path, metrics_port: int):
+    """Verify O_APPEND, os.access, and live Prometheus HTTP /metrics endpoint on FUSE3."""
+    # 1. O_APPEND through live Linux kernel FUSE3
+    log_file = mnt_a / "fuse-dir-a" / "append.log"
+    fd = os.open(str(log_file), os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, b"part1-")
+        os.write(fd, b"part2")
+    finally:
+        os.close(fd)
+    assert log_file.read_bytes() == b"part1-part2", "FUSE3 O_APPEND mismatch"
+    assert os.access(log_file, os.R_OK | os.W_OK), "FUSE3 os.access R|W should succeed"
+    log_file.unlink()
+
+    # 2. Live Prometheus /metrics scrape over loopback HTTP
+    with urllib.request.urlopen(f"http://127.0.0.1:{metrics_port}/metrics", timeout=5) as resp:
+        assert resp.status == 200
+        text = resp.read().decode("utf-8", errors="replace")
+    for expected_metric in (
+        'ffs_meta_ops_total{op="lookup"}',
+        'ffs_data_ops_total{op="read"}',
+        'ffs_data_ops_total{op="write"}',
+        'ffs_op_latency_us_count{op="read"}',
+    ):
+        assert expected_metric in text, f"Missing Prometheus metric: {expected_metric}"
+    print(f"PASS live-prometheus-metrics (port={metrics_port})", flush=True)
 
 
 def run_ld_preload_live_test(intercept_so: Path, mnt_a: Path, shm_path: Path):
@@ -465,7 +528,9 @@ def main():
             log_a = root / "fuse-mount-a.log"
             log_b = root / "fuse-mount-b.log"
 
-            def spawn_mount(mnt_path: Path, cache_path: Path, shm_path: Path | None, log_path: Path):
+            metrics_port_a = pick_free_port()
+
+            def spawn_mount(mnt_path: Path, cache_path: Path, shm_path: Path | None, log_path: Path, mport: int = 0):
                 cmd = [
                     str(ffs_cli),
                     "mount",
@@ -482,11 +547,13 @@ def main():
                     cmd.extend(["--cold-ec-space", cold_ec_space, "--cold-ec-pool", cold_ec_pool])
                 if shm_path is not None:
                     cmd.extend(["--usrbio-shm", str(shm_path), "--meta-cache-ttl-ms", "500"])
+                if mport > 0:
+                    cmd.extend(["--metrics-port", str(mport)])
                 cmd.append(str(mnt_path))
                 return subprocess.Popen(cmd, stdout=log_path.open("w"), stderr=subprocess.STDOUT)
 
-            proc_a = spawn_mount(mnt_a, cache_a, shm_a, log_a)
-            proc_b = spawn_mount(mnt_b, cache_b, None, log_b)
+            proc_a = spawn_mount(mnt_a, cache_a, shm_a, log_a, metrics_port_a)
+            proc_b = spawn_mount(mnt_b, cache_b, None, log_b, 0)
             try:
                 def wait_mount(proc, mnt_path: Path, log_path: Path):
                     def mounted():
@@ -518,11 +585,14 @@ def main():
                 # 5.2 Kernel FUSE3 fsx random workload (80 ops through /dev/fuse).
                 run_kernel_fsx(mnt_a / "fuse-dir-a" / "kernel-fsx.dat", ops=80)
 
-                # 5.3 Cross-mountpoint & cross-process POSIX byte-range lock verification.
+                # 5.3 Cross-mountpoint & cross-process POSIX byte-range lock verification (incl. F_SETLKW).
                 run_cross_process_lock_test(
                     mnt_a / "fuse-dir-a" / "locked.dat",
                     mnt_b / "fuse-dir-a" / "locked.dat",
                 )
+
+                # 5.3b Live O_APPEND, os.access, and Prometheus /metrics HTTP scrape!
+                verify_live_m4_m5_fuse(mnt_a, metrics_port_a)
 
                 # 5.4 Real LD_PRELOAD=libffs_intercept.so transparent USRBIO subprocess test!
                 if args.ffs_intercept_so is not None:

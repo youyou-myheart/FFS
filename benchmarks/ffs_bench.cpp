@@ -137,9 +137,10 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
         dst_dirs[static_cast<std::size_t>(t)] =
             setup_meta.Mkdir(root_ino, "dst-" + std::to_string(t)).value().ino;
 
-        if (mode == "lookup" || mode == "extent_commit" || mode == "extent_scan" ||
+        if (mode == "lookup" || mode == "lookup_cached" || mode == "getattr" ||
+            mode == "getattr_cached" || mode == "extent_commit" || mode == "extent_scan" ||
             mode == "file_write" || mode == "file_read_cold" || mode == "file_read_l1" ||
-            mode == "usrbio_read") {
+            mode == "file_read_l1_cached" || mode == "usrbio_read") {
             files[static_cast<std::size_t>(t)] =
                 setup_meta.Create(dirs[static_cast<std::size_t>(t)], "hot.bin").value().ino;
         }
@@ -160,13 +161,14 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
                 (void)setup_meta.Create(dirs[static_cast<std::size_t>(t)], "f-" + std::to_string(i));
             }
         }
-        if (mode == "file_read_cold" || mode == "file_read_l1" || mode == "usrbio_read") {
+        if (mode == "file_read_cold" || mode == "file_read_l1" || mode == "file_read_l1_cached" ||
+            mode == "usrbio_read") {
             auto ws = setup_data.OpenWriteSession(files[static_cast<std::size_t>(t)],
                                                   "seed-" + std::to_string(t));
             if (!ws->Write(0, seed_payload).ok() || !ws->Close().ok()) {
                 return BenchResult{.backend = cfg.backend, .mode = cfg.mode, .errors = 1};
             }
-            if (mode == "file_read_l1" || mode == "usrbio_read") {
+            if (mode == "file_read_l1" || mode == "file_read_l1_cached" || mode == "usrbio_read") {
                 // Warm L1 cache before measuring cached / USRBIO hit path.
                 (void)setup_data.Read(files[static_cast<std::size_t>(t)], 0, seed_payload.size());
             }
@@ -204,6 +206,9 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
 
     auto worker = [&](int tid) {
         ffsys::meta::MetaEngine meta(store, run_tag + "-t" + std::to_string(tid));
+        if (mode == "lookup_cached" || mode == "getattr_cached" || mode == "file_read_l1_cached") {
+            meta.ConfigureMetaCache({.enabled = true, .ttl_ms = 60000});
+        }
         ffsys::data::FileDataEngine cold_data(meta, chunks, pool, {}, nullptr);
         ffsys::data::FileDataEngine cached_data(meta, chunks, pool, {}, &l1_cache);
 
@@ -220,14 +225,23 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
             file_payload.assign(std::max<std::size_t>(1, payload), std::byte{0x77});
         }
 
+        const ffsys::Ino my_dir = dirs[static_cast<std::size_t>(tid)];
+        const ffsys::Ino my_dst = dst_dirs[static_cast<std::size_t>(tid)];
+        const ffsys::Ino my_file = files[static_cast<std::size_t>(tid)];
+
+        // Warm per-thread MetaCache once before the timed measurement window.
+        if (mode == "lookup_cached") {
+            (void)meta.Lookup(my_dir, "hot.bin");
+        } else if (mode == "getattr_cached") {
+            (void)meta.GetAttr(my_file);
+        } else if (mode == "file_read_l1_cached") {
+            (void)cached_data.Read(my_file, 0, seed_payload.size());
+        }
+
         ready.fetch_add(1, std::memory_order_release);
         while (!go.load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
-
-        const ffsys::Ino my_dir = dirs[static_cast<std::size_t>(tid)];
-        const ffsys::Ino my_dst = dst_dirs[static_cast<std::size_t>(tid)];
-        const ffsys::Ino my_file = files[static_cast<std::size_t>(tid)];
 
         for (int i = 0; i < ops_per_thread; ++i) {
             const auto t0 = Clock::now();
@@ -238,8 +252,10 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
                 ok = meta.Create(shared_sharded_dir,
                                  "s-" + std::to_string(tid) + "-" + std::to_string(i))
                          .ok();
-            } else if (mode == "lookup") {
+            } else if (mode == "lookup" || mode == "lookup_cached") {
                 ok = meta.Lookup(my_dir, "hot.bin").ok();
+            } else if (mode == "getattr" || mode == "getattr_cached") {
+                ok = meta.GetAttr(my_file).ok();
             } else if (mode == "rename_cross") {
                 const std::string name = "f-" + std::to_string(i);
                 ok = meta.Rename(my_dir, name, my_dst, name).ok();
@@ -286,7 +302,7 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
             } else if (mode == "file_read_cold") {
                 auto r = cold_data.Read(my_file, 0, seed_payload.size());
                 ok = r.ok() && r.value().size() == seed_payload.size();
-            } else if (mode == "file_read_l1") {
+            } else if (mode == "file_read_l1" || mode == "file_read_l1_cached") {
                 auto r = cached_data.Read(my_file, 0, seed_payload.size());
                 ok = r.ok() && r.value().size() == seed_payload.size();
             } else if (mode == "usrbio_read") {
@@ -353,7 +369,7 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
 
     const bool has_payload_bw = (mode == "chunk_io" || mode == "file_write" ||
                                  mode == "file_read_cold" || mode == "file_read_l1" ||
-                                 mode == "usrbio_read");
+                                 mode == "file_read_l1_cached" || mode == "usrbio_read");
     BenchResult res;
     res.backend = cfg.backend;
     res.mode = cfg.mode;

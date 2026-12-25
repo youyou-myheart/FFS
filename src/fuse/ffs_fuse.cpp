@@ -518,14 +518,28 @@ void LlSetAttr(fuse_req_t req, fuse_ino_t ino, struct stat* attr, int to_set,
     fuse_reply_attr(req, &st, 1.0);
 }
 
+void StampCallerOwner(fuse_req_t req, InodeAttr& attr) {
+    const struct fuse_ctx* ctx = fuse_req_ctx(req);
+    if (!ctx || (ctx->uid == 0 && ctx->gid == 0)) return;
+    meta::SetAttrRequest own;
+    own.mask = meta::kSetAttrUid | meta::kSetAttrGid;
+    own.uid = static_cast<std::uint32_t>(ctx->uid);
+    own.gid = static_cast<std::uint32_t>(ctx->gid);
+    if (auto updated = Self(req)->SetAttr(attr.ino, own); updated.ok()) {
+        attr = updated.value();
+    }
+}
+
 void LlMkdir(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode) {
     auto res = Self(req)->Mkdir(parent, name, mode & 07777U);
     if (!res) {
         fuse_reply_err(req, StatusToErrno(res.status()));
         return;
     }
+    InodeAttr attr = res.value();
+    StampCallerOwner(req, attr);
     struct fuse_entry_param e;
-    FillEntryParam(res.value(), e);
+    FillEntryParam(attr, e);
     fuse_reply_entry(req, &e);
 }
 
@@ -536,8 +550,10 @@ void LlCreate(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode,
         fuse_reply_err(req, StatusToErrno(res.status()));
         return;
     }
+    InodeAttr attr = res.value().first;
+    StampCallerOwner(req, attr);
     struct fuse_entry_param e;
-    FillEntryParam(res.value().first, e);
+    FillEntryParam(attr, e);
     fi->fh = res.value().second;
     fuse_reply_create(req, &e, fi);
 }

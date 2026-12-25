@@ -832,6 +832,7 @@ void MetaEngine::ConfigureMetaCache(MetaCacheOptions opts) {
     if (!opts.enabled) {
         inode_cache_.clear();
         dentry_cache_.clear();
+        extent_cache_.clear();
     }
 }
 
@@ -847,8 +848,9 @@ MetaCacheStats MetaEngine::GetMetaCacheStats() const {
 
 void MetaEngine::InvalidateInodeMetaCache(Ino ino) {
     std::lock_guard<std::mutex> lock(meta_cache_mu_);
-    if (inode_cache_.erase(ino) > 0) {
-        meta_invalidations_.fetch_add(1, std::memory_order_relaxed);
+    const auto dropped = inode_cache_.erase(ino) + extent_cache_.erase(ino);
+    if (dropped > 0) {
+        meta_invalidations_.fetch_add(dropped, std::memory_order_relaxed);
     }
 }
 
@@ -861,9 +863,10 @@ void MetaEngine::InvalidateDentryMetaCache(Ino parent_ino, std::string_view name
 
 void MetaEngine::InvalidateAllMetaCache() {
     std::lock_guard<std::mutex> lock(meta_cache_mu_);
-    const auto dropped = inode_cache_.size() + dentry_cache_.size();
+    const auto dropped = inode_cache_.size() + dentry_cache_.size() + extent_cache_.size();
     inode_cache_.clear();
     dentry_cache_.clear();
+    extent_cache_.clear();
     if (dropped > 0) {
         meta_invalidations_.fetch_add(dropped, std::memory_order_relaxed);
     }
@@ -2316,46 +2319,52 @@ Status MetaEngine::PutInline(Ino ino, std::string_view data) {
     if (data.size() > kDefaultInlineMaxBytes) {
         return Status::Error(ErrorCode::kInvalidArgument, "inline data exceeds limit");
     }
-    auto raw = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::InodeAttr());
-    if (!raw) return raw.status();
-    if (!raw.value().value.has_value()) {
-        return Status::Error(ErrorCode::kNotFound, "inode not found");
-    }
-    InodeAttr attr;
-    if (!DecodeInodeAttr(*raw.value().value, attr)) {
-        return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
-    }
-    if (attr.type != FileType::kRegular) {
-        return Status::Error(ErrorCode::kIsDirectory, "only regular files store inline data");
-    }
-    attr.size = data.size();
-    attr.layout_type = LayoutType::kInline;
-    attr.mtime_ns = NowNs();
-    attr.ctime_ns = attr.mtime_ns;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::InodeAttr());
+        if (!raw) return raw.status();
+        if (!raw.value().value.has_value()) {
+            return Status::Error(ErrorCode::kNotFound, "inode not found");
+        }
+        InodeAttr attr;
+        if (!DecodeInodeAttr(*raw.value().value, attr)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
+        }
+        if (attr.type != FileType::kRegular) {
+            return Status::Error(ErrorCode::kIsDirectory, "only regular files store inline data");
+        }
+        if (attr.layout_type != LayoutType::kInline) {
+            return Status::Error(ErrorCode::kConflict, "file already promoted out of inline");
+        }
+        attr.size = data.size();
+        attr.layout_type = LayoutType::kInline;
+        attr.mtime_ns = NowNs();
+        attr.ctime_ns = attr.mtime_ns;
 
-    backend::ConditionalWriteRequest req;
-    req.route_key = RouteKeys::InoGroup(ino);
-    req.request_id = NextRequestId("put-inline");
-    req.compares.push_back(backend::KvCompare{
-        .key = MetaKeys::InodeAttr(),
-        .expected_value = *raw.value().value,
-    });
-    req.mutations.push_back(backend::KvMutation{
-        .op = backend::KvMutation::Op::kPut,
-        .key = MetaKeys::InodeAttr(),
-        .value = EncodeInodeAttr(attr),
-    });
-    req.mutations.push_back(backend::KvMutation{
-        .op = backend::KvMutation::Op::kPut,
-        .key = MetaKeys::InlineData(),
-        .value = std::string(data),
-    });
-    auto wr = store_.ConditionalWrite(req);
-    if (!wr) return wr.status();
-    if (!wr.value().matched) {
-        return Status::Error(ErrorCode::kConflict, "concurrent inode update");
+        backend::ConditionalWriteRequest req;
+        req.route_key = RouteKeys::InoGroup(ino);
+        req.request_id = NextRequestId("put-inline");
+        req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::InodeAttr(),
+            .expected_value = *raw.value().value,
+        });
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::InodeAttr(),
+            .value = EncodeInodeAttr(attr),
+        });
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::InlineData(),
+            .value = std::string(data),
+        });
+        auto wr = store_.ConditionalWrite(req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) {
+            InvalidateInodeMetaCache(ino);
+            return Status::Ok();
+        }
     }
-    return Status::Ok();
+    return Status::Error(ErrorCode::kConflict, "concurrent inode update");
 }
 
 Result<std::string> MetaEngine::GetInline(Ino ino) {
@@ -2618,6 +2627,21 @@ Result<std::vector<Extent>> MetaEngine::ListExtentsInRange(Ino ino,
     const std::uint64_t last_byte = offset + length - 1;
     const std::uint64_t last_slot = last_byte / kLogicalChunkSize;
 
+    const std::uint64_t now = NowNs();
+    if (first_slot == last_slot) {
+        std::lock_guard<std::mutex> lock(meta_cache_mu_);
+        if (meta_cache_opts_.enabled) {
+            if (auto it = extent_cache_.find(ino); it != extent_cache_.end()) {
+                if (auto sit = it->second.find(first_slot); sit != it->second.end()) {
+                    if (now < sit->second.expires_ns) {
+                        return sit->second.extents;
+                    }
+                    it->second.erase(sit);
+                }
+            }
+        }
+    }
+
     const std::string start_key = MetaKeys::ExtentSlotPrefix(first_slot);
     const std::string end_key = MetaKeys::ExtentSlotPrefix(last_slot + 1);
 
@@ -2655,10 +2679,24 @@ Result<std::vector<Extent>> MetaEngine::ListExtentsInRange(Ino ino,
         if (!page.value().next_after_key.has_value()) break;
         cursor = page.value().next_after_key;
     }
+
+    if (first_slot == last_slot) {
+        std::lock_guard<std::mutex> lock(meta_cache_mu_);
+        if (meta_cache_opts_.enabled && meta_cache_opts_.ttl_ms > 0) {
+            if (extent_cache_.size() >= meta_cache_opts_.max_inodes && !extent_cache_.empty()) {
+                extent_cache_.erase(extent_cache_.begin());
+            }
+            extent_cache_[ino][first_slot] = CachedExtentsEntry{
+                .extents = out,
+                .expires_ns = now + meta_cache_opts_.ttl_ms * 1000000ULL,
+            };
+        }
+    }
     return out;
 }
 
 Status MetaEngine::PunchHole(Ino ino, std::uint64_t offset, std::uint64_t length) {
+    InvalidateInodeMetaCache(ino);
     if (length == 0) return Status::Ok();
     const std::string route = RouteKeys::InoGroup(ino);
 
@@ -3284,6 +3322,7 @@ Status MetaEngine::ReplaceExtentsForCompaction(Ino ino,
                                                Gen expected_next_extent_gen,
                                                const std::vector<Extent>& old_extents,
                                                std::vector<Extent> new_extents) {
+    InvalidateInodeMetaCache(ino);
     std::vector<Extent> split_new;
     split_new.reserve(new_extents.size());
     for (const auto& ext : new_extents) {
