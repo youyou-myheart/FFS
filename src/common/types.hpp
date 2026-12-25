@@ -14,6 +14,17 @@ using SpaceId = std::uint32_t;
 
 inline constexpr Ino kRootIno = 1;
 inline constexpr std::uint64_t kLogicalChunkSize = 64ULL * 1024ULL * 1024ULL;
+inline constexpr std::uint64_t kMinStripeSize = 1ULL * 1024ULL * 1024ULL;       // 1 MiB
+inline constexpr std::uint64_t kMaxStripeSize = 1024ULL * 1024ULL * 1024ULL;    // 1 GiB
+inline constexpr std::uint32_t kMaxStripeCount = 128U;
+
+// Per-file / per-directory configurable striping & concurrency policy (Lustre setstripe equivalent):
+//   - stripe_count (M): number of parallel Segment Blob lanes per writer (default 1 = 1:1).
+//   - stripe_size (chunk_size): logical slot size & target FStore Chunk capacity (default 64 MiB).
+struct StripePolicy {
+    std::uint32_t stripe_count = 1;
+    std::uint64_t stripe_size = kLogicalChunkSize;
+};
 inline constexpr std::uint64_t kDefaultInlineMaxBytes = 4ULL * 1024ULL; // 4 KiB whole-file inline cap
 inline constexpr std::uint32_t kDefaultDirSplitThreshold = 32768U;
 inline constexpr std::uint32_t kTxBucketCount = 64U;
@@ -109,6 +120,8 @@ struct InodeAttr {
     std::uint32_t dir_splitting_to = 0;
     Ino parent_ino = 0;   // Directories only: parent pointer for cycle detection
     bool deleting = false; // Directories only: frozen before rmdir / rename overwrite
+    std::uint32_t stripe_count = 1;                // 1:M parallel Segment Blob lanes per writer
+    std::uint64_t stripe_size = kLogicalChunkSize; // Logical slot & target FStore Chunk capacity
 };
 
 struct DirBucketMeta {

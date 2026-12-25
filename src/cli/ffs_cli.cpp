@@ -30,6 +30,7 @@ void PrintUsage() {
         << "  ffs gc     --master <addr> --meta-pool <pool> [--cold-ec-space <space>] [--cold-ec-pool <pool>]\n"
         << "  ffs fsck   --master <addr> --meta-pool <pool> [--cold-ec-space <space>] [--cold-ec-pool <pool>] [--repair]\n"
         << "  ffs stat   --master <addr> --meta-pool <pool> <ino>\n"
+        << "  ffs setstripe --master <addr> --meta-pool <pool> [--stripe-count <M>] [--stripe-size <bytes|4M|16M|64M>] <ino>\n"
         << "  ffs tier   --master <addr> --meta-pool <pool> --hot-space <space> --cold-ec-space <space> [--cold-ec-pool <pool>] <ino>\n"
         << "  ffs cache warmup --master <addr> --meta-pool <pool> --cache-dir <dir> <ino>\n"
         << "  ffs stripe show-default\n"
@@ -115,9 +116,35 @@ struct CliCommonArgs {
     std::string usrbio_shm;
     std::uint64_t meta_cache_ttl_ms = 0;
     std::uint16_t metrics_port = 0;
+    std::uint32_t stripe_count = 0;
+    std::uint64_t stripe_size = 0;
     bool repair = false;
     bool debug = false;
 };
+
+bool ParseByteSize(std::string_view text, std::uint64_t& out) {
+    if (text.empty()) return false;
+    std::uint64_t mult = 1;
+    std::string_view num = text;
+    const char last = text.back();
+    if (last == 'K' || last == 'k') {
+        mult = 1024ULL;
+        num.remove_suffix(1);
+    } else if (last == 'M' || last == 'm') {
+        mult = 1024ULL * 1024ULL;
+        num.remove_suffix(1);
+    } else if (last == 'G' || last == 'g') {
+        mult = 1024ULL * 1024ULL * 1024ULL;
+        num.remove_suffix(1);
+    }
+    if (num.empty()) return false;
+    try {
+        out = std::stoull(std::string(num)) * mult;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 
 bool ParseFStoreArgs(int argc, char** argv, int start_idx, CliCommonArgs& out) {
     for (int i = start_idx; i < argc; ++i) {
@@ -132,6 +159,23 @@ bool ParseFStoreArgs(int argc, char** argv, int start_idx, CliCommonArgs& out) {
             out.cfg.cold_ec_space = argv[++i];
         } else if (arg == "--cold-ec-pool" && i + 1 < argc) {
             out.cfg.cold_ec_pool = argv[++i];
+        } else if (arg == "--chunk-size-pool" && i + 1 < argc) {
+            const std::string_view spec = argv[++i];
+            const auto eq = spec.find('=');
+            std::uint64_t sz = 0;
+            if (eq == std::string_view::npos || !ParseByteSize(spec.substr(0, eq), sz) ||
+                eq + 1 >= spec.size()) {
+                std::cerr << "Invalid --chunk-size-pool spec (expected <size>=<pool>): " << spec << "\n";
+                return false;
+            }
+            out.cfg.chunk_size_pools[sz] = std::string(spec.substr(eq + 1));
+        } else if (arg == "--stripe-count" && i + 1 < argc) {
+            out.stripe_count = static_cast<std::uint32_t>(std::stoul(argv[++i]));
+        } else if (arg == "--stripe-size" && i + 1 < argc) {
+            if (!ParseByteSize(argv[++i], out.stripe_size)) {
+                std::cerr << "Invalid --stripe-size value\n";
+                return false;
+            }
         } else if (arg == "--cache-dir" && i + 1 < argc) {
             out.cache_dir = argv[++i];
         } else if (arg == "--usrbio-shm" && i + 1 < argc) {
@@ -313,11 +357,42 @@ int RunStat(int argc, char** argv) {
     std::cout << "ino=" << a.ino << " size=" << a.size << " nlink=" << a.nlink
               << " mode=0" << std::oct << (a.mode & 07777U) << std::dec
               << " layout=" << (a.layout_type == ffsys::LayoutType::kInline ? "INLINE" : "EXTENT")
+              << " stripe_count=" << a.stripe_count
+              << " stripe_size=" << a.stripe_size
               << " dir_shards=" << a.dir_shard_count
               << " extents=" << (exts.ok() ? exts.value().size() : 0)
               << " segments=" << (segs.ok() ? segs.value().size() : 0)
               << " locks=" << (locks.ok() ? locks.value().size() : 0)
               << " cap_holders=" << (caps.ok() ? caps.value().holders.size() : 0) << "\n";
+    return 0;
+}
+
+int RunSetStripe(int argc, char** argv) {
+    CliCommonArgs args;
+    if (!ParseFStoreArgs(argc, argv, 2, args)) return 2;
+    if (args.positional.empty()) {
+        std::cerr << "Target <ino> is required for ffs setstripe.\n";
+        return 2;
+    }
+    const ffsys::Ino ino = std::stoull(args.positional);
+
+    ffsys::backend::FStoreMetaAdapter meta_store(args.cfg);
+    ffsys::meta::MetaEngine meta(meta_store, "ffs-setstripe");
+    auto cur = meta.GetStripe(ino);
+    if (!cur) {
+        std::cerr << "ffs setstripe failed: " << cur.status().message() << "\n";
+        return 1;
+    }
+    ffsys::StripePolicy policy = cur.value();
+    if (args.stripe_count > 0) policy.stripe_count = args.stripe_count;
+    if (args.stripe_size > 0) policy.stripe_size = args.stripe_size;
+    auto st = meta.SetStripe(ino, policy);
+    if (!st) {
+        std::cerr << "ffs setstripe failed: " << st.message() << "\n";
+        return 1;
+    }
+    std::cout << "FFS setstripe OK: ino=" << ino << " stripe_count=" << policy.stripe_count
+              << " stripe_size=" << policy.stripe_size << "\n";
     return 0;
 }
 
@@ -409,6 +484,9 @@ int main(int argc, char** argv) {
     }
     if (cmd == "stat") {
         return RunStat(argc, argv);
+    }
+    if (cmd == "setstripe") {
+        return RunSetStripe(argc, argv);
     }
     if (cmd == "tier") {
         return RunTier(argc, argv);

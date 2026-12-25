@@ -272,6 +272,74 @@ FFS_TEST(ZeroPollingPosixBlockingLockWakeupViaWatch) {
     FFS_EXPECT_TRUE(wake_ms.load(std::memory_order_acquire) < 500);
 }
 
+FFS_TEST(ConfigurableStripe1ToMAndVariableChunkSize) {
+    backend::InMemoryMetaStore store;
+    backend::InMemoryChunkEngine chunks;
+    AlignedBufferPool pool(4096);
+    meta::MetaEngine meta(store, "stripe-test");
+    FFS_EXPECT_OK(meta.Format({}));
+    data::FileDataEngine data(meta, chunks, pool);
+
+    // 1. Configure a directory with Lustre-style setstripe: M=4 parallel Segment Blob lanes,
+    //    chunk_size = 4 MiB.
+    auto dir = meta.Mkdir(kRootIno, "striped_dir", 0755);
+    FFS_EXPECT_OK(dir.status());
+    constexpr std::uint64_t k4MiB = 4ULL << 20;
+    FFS_EXPECT_OK(meta.SetStripe(dir.value().ino, StripePolicy{
+                                                      .stripe_count = 4,
+                                                      .stripe_size = k4MiB,
+                                                  }));
+
+    // 2. Child file automatically inherits stripe_count=4, stripe_size=4MiB with zero extra RTT.
+    auto f = meta.Create(dir.value().ino, "parallel_tensor.bin", 0644);
+    FFS_EXPECT_OK(f.status());
+    FFS_EXPECT_EQ(f.value().stripe_count, 4U);
+    FFS_EXPECT_EQ(f.value().stripe_size, k4MiB);
+
+    // 3. Write 16 MiB (4 stripes x 4 MiB) in a single FileWriteSession:
+    //    must lazily create 4 distinct Segment Blobs (1:M with M=4), each with 4 MiB chunks!
+    const std::size_t total_len = 4 * static_cast<std::size_t>(k4MiB);
+    std::string payload(total_len, '\0');
+    for (std::size_t s = 0; s < 4; ++s) {
+        std::fill_n(payload.data() + s * static_cast<std::size_t>(k4MiB),
+                    static_cast<std::size_t>(k4MiB), static_cast<char>('A' + s));
+    }
+
+    auto ws = data.OpenWriteSession(f.value().ino, "writer-1to4");
+    auto wr = ws->WriteString(0, payload);
+    FFS_EXPECT_OK(wr.status());
+    FFS_EXPECT_EQ(wr.value(), total_len);
+    FFS_EXPECT_EQ(ws->stripe_count(), 4U);
+    FFS_EXPECT_EQ(ws->stripe_size(), k4MiB);
+    FFS_EXPECT_EQ(ws->blob_seq_ids().size(), 4U);
+    FFS_EXPECT_OK(ws->Close());
+
+    // 4. Verify 4 distinct sealed segments are registered on the file and every stripe reads back
+    //    byte-for-byte identical, including cross-stripe range reads!
+    auto segs = meta.ListSegments(f.value().ino);
+    FFS_EXPECT_OK(segs.status());
+    FFS_EXPECT_EQ(segs.value().size(), 4U);
+
+    // Cross-boundary read spanning [3.5 MiB, 12.5 MiB) across all 4 stripes.
+    const std::uint64_t check_off = (3ULL << 20) + (512ULL << 10);
+    const std::size_t check_len = 9ULL << 20;
+    auto rd = data.ReadString(f.value().ino, check_off, check_len);
+    FFS_EXPECT_OK(rd.status());
+    FFS_EXPECT_EQ(rd.value(), payload.substr(static_cast<std::size_t>(check_off), check_len));
+
+    // 5. Changing stripe_size on a file that already has extents must be rejected to protect slot indexing,
+    //    while changing stripe_count (M) remains allowed!
+    auto bad = meta.SetStripe(f.value().ino, StripePolicy{.stripe_count = 4, .stripe_size = 8ULL << 20});
+    FFS_EXPECT_TRUE(!bad.ok());
+    FFS_EXPECT_OK(meta.SetStripe(f.value().ino, StripePolicy{.stripe_count = 8, .stripe_size = k4MiB}));
+
+    // 6. Truncate across custom 4 MiB stripe boundary (to 6 MiB) drops slots 2..3 and zero-shadows slot 1.
+    FFS_EXPECT_OK(meta.Truncate(f.value().ino, 6ULL << 20));
+    auto rd_trunc = data.ReadString(f.value().ino, 4ULL << 20, 2ULL << 20);
+    FFS_EXPECT_OK(rd_trunc.status());
+    FFS_EXPECT_EQ(rd_trunc.value(), std::string(2ULL << 20, 'B'));
+}
+
 }  // namespace
 
 int main() { return ffsys::test::RunAllTests(); }

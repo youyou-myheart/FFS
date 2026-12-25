@@ -354,10 +354,12 @@ InMemoryChunkEngine::InMemoryChunkEngine(std::uint64_t default_chunk_capacity)
 Result<CreatedBlob> InMemoryChunkEngine::CreateBlob(SpaceTier tier,
                                                     std::string_view blob_name,
                                                     std::uint32_t preallocate_chunks,
-                                                    std::string_view request_id) {
+                                                    std::string_view request_id,
+                                                    std::uint64_t chunk_size) {
     if (preallocate_chunks == 0 || preallocate_chunks > 1024U) {
         return Status::Error(ErrorCode::kInvalidArgument, "preallocate_chunks must be in 1..1024");
     }
+    const std::uint64_t effective_cap = (chunk_size > 0) ? chunk_size : default_capacity_;
     std::lock_guard<std::mutex> lock(mu_);
     if (!request_id.empty()) {
         if (auto rit = create_receipts_.find(std::string(request_id)); rit != create_receipts_.end()) {
@@ -378,6 +380,7 @@ Result<CreatedBlob> InMemoryChunkEngine::CreateBlob(SpaceTier tier,
     rec.space_id = space_id;
     rec.tier = tier;
     rec.blob_name = std::string(blob_name);
+    rec.chunk_capacity = effective_cap;
     rec.next_cursor = 1;
 
     CreatedBlob created;
@@ -393,7 +396,7 @@ Result<CreatedBlob> InMemoryChunkEngine::CreateBlob(SpaceTier tier,
             .chunk_id = id,
             .blob_seq_id = seq_id,
             .space_id = space_id,
-            .capacity = default_capacity_,
+            .capacity = effective_cap,
         });
         rec.chunk_ids.push_back(std::move(id));
     }
@@ -436,7 +439,7 @@ Result<std::vector<AllocatedChunk>> InMemoryChunkEngine::AllocateMoreChunks(
             .chunk_id = id,
             .blob_seq_id = rec.seq_id,
             .space_id = rec.space_id,
-            .capacity = default_capacity_,
+            .capacity = rec.chunk_capacity,
         });
         rec.chunk_ids.push_back(std::move(id));
     }

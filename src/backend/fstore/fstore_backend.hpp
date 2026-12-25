@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 namespace ffsys::backend {
 
@@ -14,6 +15,7 @@ struct FStoreConfig {
     std::string pack_space;
     std::string cold_ec_space;
     std::string cold_ec_pool;             // FMeta pool bound to cold_ec_space (split deployment)
+    std::unordered_map<std::uint64_t, std::string> chunk_size_pools;  // chunk_size_bytes -> FMeta pool name
     std::string meta_dir;                 // Optional dedicated WAL/metaspace device for MetaspaceQoS
     int connect_timeout_ms = 1000;
     int rpc_timeout_ms = 5000;
@@ -76,7 +78,8 @@ public:
     Result<CreatedBlob> CreateBlob(SpaceTier tier,
                                    std::string_view blob_name,
                                    std::uint32_t preallocate_chunks,
-                                   std::string_view request_id) override;
+                                   std::string_view request_id,
+                                   std::uint64_t chunk_size = 0) override;
     Result<std::vector<AllocatedChunk>> AllocateMoreChunks(
         std::uint64_t blob_seq_id,
         std::uint32_t count,

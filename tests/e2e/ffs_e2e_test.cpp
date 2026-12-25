@@ -259,6 +259,34 @@ int RunPosixAcceptance(ffsys::backend::FStoreMetaAdapter& meta_store,
     Require(meta.ReleaseCaps(hpc_file.value().ino, "gpu-0").ok(), "release gpu-0 Fw cap");
     Require(meta.ReleaseCaps(hpc_file.value().ino, "gpu-1").ok(), "release gpu-1 Fw cap");
 
+    // 5b. Configurable 1:M (M=4) & variable stripe_size (4 MiB) directory inheritance on real FStore!
+    auto striped_dir = meta.Mkdir(ffsys::kRootIno, "striped-4x4m", 0755);
+    Require(striped_dir.ok(), "mkdir striped-4x4m");
+    constexpr std::uint64_t k4MiB = 4ULL << 20;
+    Require(meta.SetStripe(striped_dir.value().ino,
+                           ffsys::StripePolicy{.stripe_count = 4, .stripe_size = k4MiB})
+                .ok(),
+            "setstripe M=4 stripe_size=4MiB on real FStore");
+    auto striped_file = meta.Create(striped_dir.value().ino, "lanes.bin", 0644);
+    Require(striped_file.ok() && striped_file.value().stripe_count == 4 &&
+                striped_file.value().stripe_size == k4MiB,
+            "child inherited M=4 stripe_size=4MiB on real FStore");
+    {
+        auto sw = data.OpenWriteSession(striped_file.value().ino, "e2e-1to4");
+        const std::string lane0 = Pattern('0', 16384);
+        const std::string lane1 = Pattern('1', 16384);
+        const std::string lane2 = Pattern('2', 16384);
+        const std::string lane3 = Pattern('3', 16384);
+        Require(sw->WriteString(0 * k4MiB, lane0).ok(), "write lane 0");
+        Require(sw->WriteString(1 * k4MiB, lane1).ok(), "write lane 1");
+        Require(sw->WriteString(2 * k4MiB, lane2).ok(), "write lane 2");
+        Require(sw->WriteString(3 * k4MiB, lane3).ok(), "write lane 3");
+        Require(sw->blob_seq_ids().size() == 4, "1:4 writer created 4 parallel Segment Blobs on real FStore");
+        Require(sw->Close().ok(), "close 1:4 writer");
+        Require(data.ReadString(striped_file.value().ino, 2 * k4MiB, lane2.size()).value() == lane2,
+                "1:4 striped file lane 2 reads back intact on real FStore");
+    }
+
     auto tiered = worker.TierFileToColdEc(hpc_file.value().ino);
     Require(tiered.ok() && tiered.value(),
             "tier file to Cold EC segment on real FStore: " + tiered.status().message());

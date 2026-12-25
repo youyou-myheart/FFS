@@ -255,11 +255,14 @@ public:
 
     // Two-phase FStore Blob allocation primitives:
     //   1. CreateBlob: creates a named single-writer Blob and preallocates initial chunks.
+    //      chunk_size == 0 selects the backend's default chunk capacity (kLogicalChunkSize).
     //   2. AllocateMoreChunks: extends an existing Blob sequentially without creating new Blobs.
     virtual Result<CreatedBlob> CreateBlob(SpaceTier tier,
                                            std::string_view blob_name,
                                            std::uint32_t preallocate_chunks,
-                                           std::string_view request_id) {
+                                           std::string_view request_id,
+                                           std::uint64_t chunk_size = 0) {
+        (void)chunk_size;
         auto chunks = AllocateChunks(tier, blob_name, preallocate_chunks, request_id);
         if (!chunks) return chunks.status();
         if (chunks.value().empty()) {
@@ -336,9 +339,10 @@ public:
     virtual AsyncTask<Result<CreatedBlob>> CreateBlobAsync(SpaceTier tier,
                                                            std::string blob_name,
                                                            std::uint32_t preallocate_chunks,
-                                                           std::string request_id) {
+                                                           std::string request_id,
+                                                           std::uint64_t chunk_size = 0) {
         return AsyncTask<Result<CreatedBlob>>::Ready(
-            CreateBlob(tier, blob_name, preallocate_chunks, request_id));
+            CreateBlob(tier, blob_name, preallocate_chunks, request_id, chunk_size));
     }
     virtual AsyncTask<Result<std::vector<AllocatedChunk>>> AllocateMoreChunksAsync(
         std::uint64_t blob_seq_id,

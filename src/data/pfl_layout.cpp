@@ -48,6 +48,7 @@ Status PflLayoutEngine::Validate(const PflPolicy& policy) {
         return Status::Error(ErrorCode::kInvalidArgument, "PFL policy must contain >= 1 component");
     }
     std::uint64_t expected_start = 0;
+    std::uint64_t policy_slot_size = 0;
     for (std::size_t i = 0; i < policy.components.size(); ++i) {
         const auto& c = policy.components[i];
         if (c.start_offset != expected_start) {
@@ -56,24 +57,32 @@ Status PflLayoutEngine::Validate(const PflPolicy& policy) {
         }
         if (c.layout_type == LayoutType::kInline) {
             return Status::Error(ErrorCode::kInvalidArgument,
-                                 "Inline is whole-file only; PFL components must be striped on 64 MiB slots");
+                                 "Inline is whole-file only; PFL components must be striped");
         }
-        if (c.stripe_count == 0 || c.stripe_size != kLogicalChunkSize) {
+        if (c.stripe_count == 0 || c.stripe_count > kMaxStripeCount ||
+            c.stripe_size < kMinStripeSize || c.stripe_size > kMaxStripeSize ||
+            (c.stripe_size % kMinStripeSize) != 0) {
             return Status::Error(ErrorCode::kInvalidArgument,
-                                 "PFL components must use stripe_size == kLogicalChunkSize (64 MiB)");
+                                 "PFL component stripe_size must be a 1 MiB multiple in [1 MiB, 1 GiB]");
+        }
+        if (policy_slot_size == 0) {
+            policy_slot_size = c.stripe_size;
+        } else if (c.stripe_size != policy_slot_size) {
+            return Status::Error(ErrorCode::kInvalidArgument,
+                                 "PFL components within a file must share a uniform stripe_size");
         }
         const bool is_last = (i + 1 == policy.components.size());
         if (!is_last) {
-            if (c.end_offset <= c.start_offset || (c.end_offset % kLogicalChunkSize) != 0) {
+            if (c.end_offset <= c.start_offset || (c.end_offset % c.stripe_size) != 0) {
                 return Status::Error(ErrorCode::kInvalidArgument,
-                                     "non-final PFL component end_offset must be a positive multiple of 64 MiB");
+                                     "non-final PFL component end_offset must be a positive multiple of stripe_size");
             }
             expected_start = c.end_offset;
         } else {
             if (c.end_offset != 0 &&
-                (c.end_offset <= c.start_offset || (c.end_offset % kLogicalChunkSize) != 0)) {
+                (c.end_offset <= c.start_offset || (c.end_offset % c.stripe_size) != 0)) {
                 return Status::Error(ErrorCode::kInvalidArgument,
-                                     "final PFL component end_offset must be 0 or aligned multiple of 64 MiB");
+                                     "final PFL component end_offset must be 0 or aligned multiple of stripe_size");
             }
         }
     }
@@ -93,7 +102,7 @@ Result<StripeLocation> PflLayoutEngine::Resolve(const PflPolicy& policy,
             loc.component_index = i;
             loc.layout_type = c.layout_type;
             loc.tier = c.preferred_tier;
-            loc.logical_chunk_idx = file_offset / kLogicalChunkSize;
+            loc.logical_chunk_idx = file_offset / c.stripe_size;
 
             const std::uint64_t rel = file_offset - c.start_offset;
             const std::uint64_t comp_rem =

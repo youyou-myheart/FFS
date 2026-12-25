@@ -42,6 +42,9 @@ struct WriteSessionOptions {
     std::uint32_t preallocate_chunks = 0;  // 0 => use FileDataOptions::default_preallocate_chunks
     std::uint32_t refill_chunks = 0;       // 0 => use FileDataOptions::default_refill_chunks
     LeaseId lease_id = 0;
+    // Optional overrides for per-writer 1:M parallelism and chunk size (0 => inherit from InodeAttr).
+    std::uint32_t stripe_count = 0;
+    std::uint64_t stripe_size = 0;
     // When true, appends consecutive writes into the same open Chunk inside this session's
     // Segment Blob until full or Flush()/Close(), minimizing chunk count on small sequential writes.
     bool pack_writes_in_open_chunk = false;
@@ -83,14 +86,31 @@ public:
 
     Ino ino() const noexcept { return ino_; }
     const std::string& session_id() const noexcept { return session_id_; }
-    std::uint64_t blob_seq_id() const noexcept { return blob_seq_id_; }
-    std::uint64_t allocated_chunks() const noexcept { return allocated_chunks_; }
+    std::uint64_t blob_seq_id() const noexcept;
+    std::vector<std::uint64_t> blob_seq_ids() const;
+    std::uint64_t allocated_chunks() const noexcept;
+    std::uint32_t stripe_count() const noexcept { return effective_stripe_count_; }
+    std::uint64_t stripe_size() const noexcept { return effective_stripe_size_; }
     bool is_closed() const noexcept { return closed_; }
 
 private:
-    Status EnsureSegmentCreated();
-    Result<backend::AllocatedChunk> TakeNextChunk();
-    Result<std::vector<backend::AllocatedChunk>> TakeChunkBatch(std::size_t count);
+    struct BlobLane {
+        std::uint32_t lane_idx = 0;
+        std::uint64_t blob_seq_id = 0;
+        SpaceId space_id = 0;
+        std::string blob_name;
+        std::uint64_t allocated_chunks = 0;
+        std::deque<backend::AllocatedChunk> ready_chunks;
+        std::optional<backend::AllocatedChunk> active_chunk;
+        std::uint64_t active_chunk_offset = 0;
+    };
+
+    void EnsureLanesInitialized(const InodeAttr& attr);
+    std::uint32_t LaneIndexForOffset(std::uint64_t file_offset) const noexcept;
+    Status EnsureLaneSegmentCreated(BlobLane& lane);
+    Result<backend::AllocatedChunk> TakeNextChunk(BlobLane& lane);
+    Result<std::vector<backend::AllocatedChunk>> TakeChunkBatch(BlobLane& lane, std::size_t count);
+    Status FlushLane(BlobLane& lane);
     Result<Extent> WritePayloadToChunk(const backend::AllocatedChunk& initial_chunk,
                                        std::uint64_t file_offset,
                                        std::span<const std::byte> payload);
@@ -102,15 +122,9 @@ private:
     std::string session_id_;
     WriteSessionOptions opts_;
 
-    std::uint64_t blob_seq_id_ = 0;
-    SpaceId space_id_ = 0;
-    std::string blob_name_;
-    std::uint64_t allocated_chunks_ = 0;
-    std::deque<backend::AllocatedChunk> ready_chunks_;
-
-    // Optional open chunk reused across multiple writes when pack_writes_in_open_chunk == true.
-    std::optional<backend::AllocatedChunk> active_chunk_;
-    std::uint64_t active_chunk_offset_ = 0;
+    std::uint32_t effective_stripe_count_ = 1;
+    std::uint64_t effective_stripe_size_ = kLogicalChunkSize;
+    std::vector<BlobLane> lanes_;
     bool closed_ = false;
 };
 

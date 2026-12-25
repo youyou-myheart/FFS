@@ -104,20 +104,24 @@ Result<bool> MaintenanceWorker::RewriteFileToTier(Ino ino,
         std::uint64_t offset = 0;
         std::uint64_t length = 0;
     };
+    const std::uint64_t slot_size =
+        (attr.stripe_size >= kMinStripeSize && attr.stripe_size <= kMaxStripeSize)
+            ? attr.stripe_size
+            : kLogicalChunkSize;
     std::vector<LiveRange> merged_ranges;
     for (const auto& seg : resolved) {
         if (seg.is_hole || seg.length == 0) continue;
-        // Split each live range cleanly along 64 MiB logical chunk slot boundaries and merge
+        // Split each live range cleanly along the file's logical chunk slot boundaries and merge
         // adjacent non-hole subranges within the same slot.
         std::uint64_t cur = seg.file_offset;
         std::uint64_t rem = seg.length;
         while (rem > 0) {
-            const std::uint64_t slot_idx = cur / kLogicalChunkSize;
-            const std::uint64_t slot_end = (slot_idx + 1) * kLogicalChunkSize;
+            const std::uint64_t slot_idx = cur / slot_size;
+            const std::uint64_t slot_end = (slot_idx + 1) * slot_size;
             const std::uint64_t take = std::min(rem, slot_end - cur);
             if (!merged_ranges.empty() &&
                 merged_ranges.back().offset + merged_ranges.back().length == cur &&
-                (merged_ranges.back().offset / kLogicalChunkSize) == slot_idx) {
+                (merged_ranges.back().offset / slot_size) == slot_idx) {
                 merged_ranges.back().length += take;
             } else {
                 merged_ranges.push_back(LiveRange{.offset = cur, .length = take});
@@ -242,7 +246,7 @@ Result<bool> MaintenanceWorker::RewriteFileToTier(Ino ino,
             .crc32c = 0,
             .packed = false,
             .is_hole = false,
-            .logical_chunk_idx = lr.offset / kLogicalChunkSize,
+            .logical_chunk_idx = lr.offset / slot_size,
         });
     }
 

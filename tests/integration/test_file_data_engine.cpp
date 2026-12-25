@@ -23,8 +23,8 @@ public:
 
     ffsys::Result<ffsys::backend::CreatedBlob> CreateBlob(
         ffsys::SpaceTier tier, std::string_view blob_name, std::uint32_t preallocate_chunks,
-        std::string_view request_id) override {
-        return inner_.CreateBlob(tier, blob_name, preallocate_chunks, request_id);
+        std::string_view request_id, std::uint64_t chunk_size = 0) override {
+        return inner_.CreateBlob(tier, blob_name, preallocate_chunks, request_id, chunk_size);
     }
     ffsys::Result<std::vector<ffsys::backend::AllocatedChunk>> AllocateMoreChunks(
         std::uint64_t blob_seq_id, std::uint32_t count, std::string_view request_id) override {

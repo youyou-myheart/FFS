@@ -473,6 +473,8 @@ struct FStoreChunkAdapter::Impl {
 
     std::unique_ptr<::chunkstore::meta::DistributedClient> meta_client;
     std::unique_ptr<::chunkstore::meta::DistributedClient> ec_meta_client;
+    std::unordered_map<std::string, std::unique_ptr<::chunkstore::meta::DistributedClient>> pool_clients;
+    std::unordered_map<std::uint64_t, std::string> blob_pools;
     std::unique_ptr<::chunkstore::tier::EcBlobTier> ec_tier;
     std::mutex mu;
     std::unordered_map<std::string, CachedChunkRoute> chunk_routes;
@@ -510,6 +512,42 @@ struct FStoreChunkAdapter::Impl {
                 cfg.master_endpoint, cfg.meta_pool, cfg.connect_timeout_ms, cfg.rpc_timeout_ms);
         }
         return *meta_client;
+    }
+
+    static std::string PoolNameForChunkSize(const FStoreConfig& cfg, std::uint64_t chunk_size) {
+        if (chunk_size > 0) {
+            if (auto it = cfg.chunk_size_pools.find(chunk_size);
+                it != cfg.chunk_size_pools.end() && !it->second.empty()) {
+                return it->second;
+            }
+        }
+        return cfg.meta_pool;
+    }
+
+    ::chunkstore::meta::DistributedClient& MetaForPool(const FStoreConfig& cfg,
+                                                       const std::string& pool_name) {
+        if (pool_name.empty() || pool_name == cfg.meta_pool) {
+            return Meta(cfg);
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        auto& cli = pool_clients[pool_name];
+        if (!cli) {
+            cli = std::make_unique<::chunkstore::meta::DistributedClient>(
+                cfg.master_endpoint, pool_name, cfg.connect_timeout_ms, cfg.rpc_timeout_ms);
+        }
+        return *cli;
+    }
+
+    ::chunkstore::meta::DistributedClient& MetaForBlob(const FStoreConfig& cfg,
+                                                       std::uint64_t blob_seq_id) {
+        std::string pool_name;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (auto it = blob_pools.find(blob_seq_id); it != blob_pools.end()) {
+                pool_name = it->second;
+            }
+        }
+        return MetaForPool(cfg, pool_name);
     }
 
     ::chunkstore::meta::DistributedClient& EcMeta(const FStoreConfig& cfg) {
@@ -733,13 +771,15 @@ Status FStoreChunkAdapter::EnsureColdEcSpace(std::uint32_t data_shards,
 Result<CreatedBlob> FStoreChunkAdapter::CreateBlob(SpaceTier tier,
                                                    std::string_view blob_name,
                                                    std::uint32_t preallocate_chunks,
-                                                   std::string_view request_id) {
+                                                   std::string_view request_id,
+                                                   std::uint64_t chunk_size) {
     if (tier == SpaceTier::kColdEc && Impl::HasColdEc(config_)) {
         try {
             const std::uint64_t h = StableHash64(blob_name);
             const std::uint64_t ec_seq =
                 Impl::kEcBlobSeqBit | ((h & ((1ULL << 62) - 1ULL)) ? (h & ((1ULL << 62) - 1ULL)) : 1ULL);
             const std::uint32_t count = std::max<std::uint32_t>(1U, preallocate_chunks);
+            const std::uint64_t cap = (chunk_size > 0) ? chunk_size : kLogicalChunkSize;
             CreatedBlob out;
             out.blob_seq_id = ec_seq;
             out.space_id = 0xEC00U;
@@ -757,7 +797,7 @@ Result<CreatedBlob> FStoreChunkAdapter::CreateBlob(SpaceTier tier,
                         .chunk_id = cid,
                         .blob_seq_id = ec_seq,
                         .space_id = out.space_id,
-                        .capacity = kLogicalChunkSize,
+                        .capacity = cap,
                     });
                 }
             }
@@ -769,10 +809,16 @@ Result<CreatedBlob> FStoreChunkAdapter::CreateBlob(SpaceTier tier,
         }
     }
     try {
-        const auto resp = impl_->Meta(config_).create_blob(blob_name, preallocate_chunks, request_id);
+        const std::string pool_name = Impl::PoolNameForChunkSize(config_, chunk_size);
+        const auto resp =
+            impl_->MetaForPool(config_, pool_name).create_blob(blob_name, preallocate_chunks, request_id);
         CreatedBlob out;
         out.blob_seq_id = resp.blob().seq_id();
         out.space_id = resp.blob().space_id();
+        if (pool_name != config_.meta_pool) {
+            std::lock_guard<std::mutex> lock(impl_->mu);
+            impl_->blob_pools[out.blob_seq_id] = pool_name;
+        }
         out.chunks.reserve(static_cast<std::size_t>(resp.chunks_size()));
         for (const auto& route : resp.chunks()) {
             out.chunks.push_back(impl_->CacheRoute(config_, out.blob_seq_id, out.space_id, route));
@@ -809,7 +855,8 @@ Result<std::vector<AllocatedChunk>> FStoreChunkAdapter::AllocateMoreChunks(
         return out;
     }
     try {
-        const auto resp = impl_->Meta(config_).allocate_chunks(blob_seq_id, count, request_id);
+        const auto resp =
+            impl_->MetaForBlob(config_, blob_seq_id).allocate_chunks(blob_seq_id, count, request_id);
         std::vector<AllocatedChunk> out;
         out.reserve(static_cast<std::size_t>(resp.chunks_size()));
         for (const auto& route : resp.chunks()) {
@@ -1110,7 +1157,7 @@ Status FStoreChunkAdapter::DeleteBlob(std::uint64_t blob_seq_id) {
         }
     }
     try {
-        auto& cli = impl_->Meta(config_);
+        auto& cli = impl_->MetaForBlob(config_, blob_seq_id);
         try {
             (void)cli.finalize_blob(blob_seq_id);
         } catch (const ::chunkstore::master::RemoteError& e) {
@@ -1214,7 +1261,8 @@ std::uint64_t FStoreChunkAdapter::Capabilities() const noexcept {
 Result<CreatedBlob> FStoreChunkAdapter::CreateBlob(SpaceTier,
                                                    std::string_view,
                                                    std::uint32_t,
-                                                   std::string_view) {
+                                                   std::string_view,
+                                                   std::uint64_t) {
     return NotLinkedStatus();
 }
 

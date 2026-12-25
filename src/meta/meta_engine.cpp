@@ -15,6 +15,17 @@ namespace ffsys::meta {
 namespace {
 
 constexpr std::uint32_t kCodecVersion = 2;
+constexpr std::uint32_t kInodeAttrCodecV3 = 3;
+
+std::uint64_t EffectiveStripeSize(const InodeAttr& a) noexcept {
+    return (a.stripe_size >= kMinStripeSize && a.stripe_size <= kMaxStripeSize)
+               ? a.stripe_size
+               : kLogicalChunkSize;
+}
+
+std::uint32_t EffectiveStripeCount(const InodeAttr& a) noexcept {
+    return (a.stripe_count >= 1U && a.stripe_count <= kMaxStripeCount) ? a.stripe_count : 1U;
+}
 constexpr std::uint64_t kInoBatchSize = 4096;
 constexpr std::size_t kMaxBatchDeletes = 2000;
 
@@ -91,7 +102,7 @@ bool DecodeU64(std::string_view raw, std::uint64_t& v) {
 
 std::string EncodeInodeAttr(const InodeAttr& a) {
     std::string out;
-    AppendU32(out, kCodecVersion);
+    AppendU32(out, kInodeAttrCodecV3);
     AppendU64(out, a.ino);
     AppendU8(out, static_cast<std::uint8_t>(a.type));
     AppendU32(out, a.mode);
@@ -114,6 +125,8 @@ std::string EncodeInodeAttr(const InodeAttr& a) {
     AppendU32(out, a.dir_splitting_to);
     AppendU64(out, a.parent_ino);
     AppendU8(out, a.deleting ? 1 : 0);
+    AppendU32(out, EffectiveStripeCount(a));
+    AppendU64(out, EffectiveStripeSize(a));
     return out;
 }
 
@@ -121,7 +134,7 @@ bool DecodeInodeAttr(std::string_view raw, InodeAttr& a) {
     Reader r(raw);
     std::uint32_t ver = 0;
     std::uint8_t t = 0, lt = 0, imm = 0, orph = 0, ds = 0, del = 0;
-    if (!r.ReadU32(ver) || ver != kCodecVersion) return false;
+    if (!r.ReadU32(ver) || (ver != kCodecVersion && ver != kInodeAttrCodecV3)) return false;
     if (!r.ReadU64(a.ino) || !r.ReadU8(t) || !r.ReadU32(a.mode) ||
         !r.ReadU32(a.uid) || !r.ReadU32(a.gid) || !r.ReadU32(a.nlink) ||
         !r.ReadU64(a.size) || !r.ReadU64(a.atime_ns) || !r.ReadU64(a.mtime_ns) ||
@@ -138,6 +151,14 @@ bool DecodeInodeAttr(std::string_view raw, InodeAttr& a) {
     a.orphan = (orph != 0);
     a.dir_shard_state = static_cast<DirShardState>(ds);
     a.deleting = (del != 0);
+    if (ver >= kInodeAttrCodecV3) {
+        if (!r.ReadU32(a.stripe_count) || !r.ReadU64(a.stripe_size)) return false;
+        a.stripe_count = EffectiveStripeCount(a);
+        a.stripe_size = EffectiveStripeSize(a);
+    } else {
+        a.stripe_count = 1;
+        a.stripe_size = kLogicalChunkSize;
+    }
     return true;
 }
 
@@ -933,9 +954,18 @@ Result<InodeAttr> MetaEngine::GetAttr(Ino ino) {
     return attr;
 }
 
-void MetaEngine::CacheDirShardCount(Ino dir_ino, std::uint32_t shard_count) {
+void MetaEngine::CacheDirShardCount(Ino dir_ino,
+                                    std::uint32_t shard_count,
+                                    std::uint32_t stripe_count,
+                                    std::uint64_t stripe_size) {
     std::lock_guard<std::mutex> lock(dir_cache_mu_);
-    dir_shard_cache_[dir_ino] = std::max<std::uint32_t>(1U, shard_count);
+    dir_shard_cache_[dir_ino] = DirCacheEntry{
+        .shard_count = std::max<std::uint32_t>(1U, shard_count),
+        .stripe_count = (stripe_count >= 1U && stripe_count <= kMaxStripeCount) ? stripe_count : 1U,
+        .stripe_size = (stripe_size >= kMinStripeSize && stripe_size <= kMaxStripeSize)
+                           ? stripe_size
+                           : kLogicalChunkSize,
+    };
 }
 
 void MetaEngine::InvalidateDirCache(Ino dir_ino) {
@@ -949,9 +979,11 @@ Result<MetaEngine::DirRoutingInfo> MetaEngine::ResolveDirRouting(Ino dir_ino) {
         if (auto it = dir_shard_cache_.find(dir_ino); it != dir_shard_cache_.end()) {
             dir_cache_hits_.fetch_add(1, std::memory_order_relaxed);
             return DirRoutingInfo{
-                .shard_count = it->second,
+                .shard_count = it->second.shard_count,
                 .state = DirShardState::kStable,
                 .splitting_to = 0,
+                .stripe_count = it->second.stripe_count,
+                .stripe_size = it->second.stripe_size,
             };
         }
     }
@@ -965,11 +997,76 @@ Result<MetaEngine::DirRoutingInfo> MetaEngine::ResolveDirRouting(Ino dir_ino) {
         .shard_count = std::max<std::uint32_t>(1U, attr.value().dir_shard_count),
         .state = attr.value().dir_shard_state,
         .splitting_to = attr.value().dir_splitting_to,
+        .stripe_count = EffectiveStripeCount(attr.value()),
+        .stripe_size = EffectiveStripeSize(attr.value()),
     };
     if (info.state == DirShardState::kStable) {
-        CacheDirShardCount(dir_ino, info.shard_count);
+        CacheDirShardCount(dir_ino, info.shard_count, info.stripe_count, info.stripe_size);
     }
     return info;
+}
+
+Status MetaEngine::SetStripe(Ino ino, const StripePolicy& policy) {
+    if (policy.stripe_count == 0 || policy.stripe_count > kMaxStripeCount) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "stripe_count must be in 1.." + std::to_string(kMaxStripeCount));
+    }
+    if (policy.stripe_size < kMinStripeSize || policy.stripe_size > kMaxStripeSize ||
+        (policy.stripe_size % kMinStripeSize) != 0) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "stripe_size must be a 1 MiB multiple in [1 MiB, 1 GiB]");
+    }
+    InvalidateInodeMetaCache(ino);
+    InvalidateDirCache(ino);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        auto raw = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::InodeAttr());
+        if (!raw) return raw.status();
+        if (!raw.value().value.has_value()) {
+            return Status::Error(ErrorCode::kNotFound, "inode not found");
+        }
+        InodeAttr attr;
+        if (!DecodeInodeAttr(*raw.value().value, attr)) {
+            return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
+        }
+        if (attr.type == FileType::kRegular && attr.layout_type != LayoutType::kInline &&
+            EffectiveStripeSize(attr) != policy.stripe_size) {
+            return Status::Error(
+                ErrorCode::kInvalidArgument,
+                "cannot change stripe_size on a non-empty file that already has extents");
+        }
+        attr.stripe_count = policy.stripe_count;
+        attr.stripe_size = policy.stripe_size;
+        ++attr.layout_epoch;
+        attr.ctime_ns = NowNs();
+
+        backend::ConditionalWriteRequest req;
+        req.route_key = RouteKeys::InoGroup(ino);
+        req.request_id = NextRequestId("set-stripe");
+        req.compares.push_back(backend::KvCompare{
+            .key = MetaKeys::InodeAttr(),
+            .expected_value = *raw.value().value,
+        });
+        req.mutations.push_back(backend::KvMutation{
+            .op = backend::KvMutation::Op::kPut,
+            .key = MetaKeys::InodeAttr(),
+            .value = EncodeInodeAttr(attr),
+        });
+        auto wr = store_.ConditionalWrite(req);
+        if (!wr) return wr.status();
+        if (wr.value().matched) {
+            return Status::Ok();
+        }
+    }
+    return Status::Error(ErrorCode::kConflict, "contention updating stripe policy");
+}
+
+Result<StripePolicy> MetaEngine::GetStripe(Ino ino) {
+    auto attr = GetAttr(ino);
+    if (!attr) return attr.status();
+    return StripePolicy{
+        .stripe_count = EffectiveStripeCount(attr.value()),
+        .stripe_size = EffectiveStripeSize(attr.value()),
+    };
 }
 
 Result<std::uint32_t> MetaEngine::ResolveDirShardCount(Ino dir_ino) {
@@ -1183,6 +1280,8 @@ Status MetaEngine::CreateInodeAndDentry(Ino parent_ino,
         attr.orphan = false;
         attr.dir_shard_count = 1;
         attr.parent_ino = (type == FileType::kDirectory) ? parent_ino : 0;
+        attr.stripe_count = routing.stripe_count;
+        attr.stripe_size = routing.stripe_size;
 
         backend::ConditionalWriteRequest ino_req;
         ino_req.route_key = RouteKeys::InoGroup(child_ino);
@@ -2408,18 +2507,10 @@ Result<Gen> MetaEngine::CommitExtentsBatch(Ino ino,
     if (extents.empty()) {
         return Status::Error(ErrorCode::kInvalidArgument, "extents batch cannot be empty");
     }
-    std::vector<Extent> pieces;
-    pieces.reserve(extents.size());
     for (const auto& ext : extents) {
         if (ext.length == 0) {
             return Status::Error(ErrorCode::kInvalidArgument, "extent length must be > 0");
         }
-        auto split = data::ExtentMap::SplitToLogicalSlots(ext, kLogicalChunkSize);
-        pieces.insert(pieces.end(), std::make_move_iterator(split.begin()),
-                      std::make_move_iterator(split.end()));
-    }
-    if (pieces.size() > 4000U) {
-        return Status::Error(ErrorCode::kInvalidArgument, "extent batch exceeds single-RPC mutation limit");
     }
 
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -2431,6 +2522,18 @@ Result<Gen> MetaEngine::CommitExtentsBatch(Ino ino,
         InodeAttr attr;
         if (!DecodeInodeAttr(*raw.value().value, attr)) {
             return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
+        }
+        const std::uint64_t slot_size = EffectiveStripeSize(attr);
+        std::vector<Extent> pieces;
+        pieces.reserve(extents.size());
+        for (const auto& ext : extents) {
+            auto split = data::ExtentMap::SplitToLogicalSlots(ext, slot_size);
+            pieces.insert(pieces.end(), std::make_move_iterator(split.begin()),
+                          std::make_move_iterator(split.end()));
+        }
+        if (pieces.size() > 4000U) {
+            return Status::Error(ErrorCode::kInvalidArgument,
+                                 "extent batch exceeds single-RPC mutation limit");
         }
         const Gen base_gen = attr.next_extent_gen;
         attr.next_extent_gen += pieces.size();
@@ -2472,12 +2575,18 @@ Result<Gen> MetaEngine::CommitExtentsBatch(Ino ino,
     return Status::Error(ErrorCode::kConflict, "contention committing extent batch");
 }
 
-Status MetaEngine::CommitExtentDetached(Ino ino, Extent extent, Gen caller_commit_gen) {
+Status MetaEngine::CommitExtentDetached(Ino ino,
+                                        Extent extent,
+                                        Gen caller_commit_gen,
+                                        std::uint64_t stripe_size) {
     if (extent.length == 0 || caller_commit_gen == 0) {
         return Status::Error(ErrorCode::kInvalidArgument,
                              "extent length and caller_commit_gen must be > 0");
     }
-    auto pieces = data::ExtentMap::SplitToLogicalSlots(extent, kLogicalChunkSize);
+    const std::uint64_t slot_size =
+        (stripe_size >= kMinStripeSize && stripe_size <= kMaxStripeSize) ? stripe_size
+                                                                         : kLogicalChunkSize;
+    auto pieces = data::ExtentMap::SplitToLogicalSlots(extent, slot_size);
     backend::ConditionalWriteRequest req;
     req.route_key = RouteKeys::InoGroup(ino);
     req.request_id = NextRequestId("commit-ext-detached");
@@ -2549,7 +2658,6 @@ Result<Gen> MetaEngine::PromoteInlineToExtent(Ino ino, Extent extent, std::uint6
     if (extent.length == 0) {
         return Status::Error(ErrorCode::kInvalidArgument, "promoted extent length must be > 0");
     }
-    auto pieces = data::ExtentMap::SplitToLogicalSlots(extent, kLogicalChunkSize);
     for (int attempt = 0; attempt < 8; ++attempt) {
         auto raw = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::InodeAttr());
         if (!raw) return raw.status();
@@ -2560,6 +2668,7 @@ Result<Gen> MetaEngine::PromoteInlineToExtent(Ino ino, Extent extent, std::uint6
         if (!DecodeInodeAttr(*raw.value().value, attr)) {
             return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
         }
+        auto pieces = data::ExtentMap::SplitToLogicalSlots(extent, EffectiveStripeSize(attr));
         const Gen base_gen = attr.next_extent_gen;
         attr.next_extent_gen += pieces.size();
         attr.layout_type = LayoutType::kExtentTree;
@@ -2640,13 +2749,19 @@ Result<std::vector<Extent>> MetaEngine::ListExtents(Ino ino) {
 
 Result<std::vector<Extent>> MetaEngine::ListExtentsInRange(Ino ino,
                                                            std::uint64_t offset,
-                                                           std::uint64_t length) {
+                                                           std::uint64_t length,
+                                                           std::uint64_t stripe_size) {
     if (length == 0) {
         return std::vector<Extent>{};
     }
-    const std::uint64_t first_slot = offset / kLogicalChunkSize;
+    std::uint64_t slot_size = stripe_size;
+    if (slot_size < kMinStripeSize || slot_size > kMaxStripeSize) {
+        auto attr_res = GetAttr(ino);
+        slot_size = attr_res.ok() ? EffectiveStripeSize(attr_res.value()) : kLogicalChunkSize;
+    }
+    const std::uint64_t first_slot = offset / slot_size;
     const std::uint64_t last_byte = offset + length - 1;
-    const std::uint64_t last_slot = last_byte / kLogicalChunkSize;
+    const std::uint64_t last_slot = last_byte / slot_size;
 
     const std::uint64_t now = NowNs();
     if (first_slot == last_slot) {
@@ -2807,8 +2922,9 @@ Status MetaEngine::Truncate(Ino ino, std::uint64_t new_size) {
         // [new_size, slot_end) in new_size's own slot so a subsequent extend NEVER resurrects
         // truncated data!
         if (attr.layout_type != LayoutType::kInline && new_size < old_size) {
-            const std::uint64_t boundary_slot = new_size / kLogicalChunkSize;
-            const std::uint64_t slot_end = (boundary_slot + 1) * kLogicalChunkSize;
+            const std::uint64_t slot_size = EffectiveStripeSize(attr);
+            const std::uint64_t boundary_slot = new_size / slot_size;
+            const std::uint64_t slot_end = (boundary_slot + 1) * slot_size;
             const std::string tail_start = MetaKeys::ExtentSlotPrefix(boundary_slot + 1);
 
             // Step A: Delete any extents in slots strictly after boundary_slot.
@@ -3344,18 +3460,6 @@ Status MetaEngine::ReplaceExtentsForCompaction(Ino ino,
                                                const std::vector<Extent>& old_extents,
                                                std::vector<Extent> new_extents) {
     InvalidateInodeMetaCache(ino);
-    std::vector<Extent> split_new;
-    split_new.reserve(new_extents.size());
-    for (const auto& ext : new_extents) {
-        auto pieces = data::ExtentMap::SplitToLogicalSlots(ext, kLogicalChunkSize);
-        split_new.insert(split_new.end(), std::make_move_iterator(pieces.begin()),
-                         std::make_move_iterator(pieces.end()));
-    }
-    if (old_extents.size() + split_new.size() > 4000U) {
-        return Status::Error(ErrorCode::kInvalidArgument,
-                             "compaction batch exceeds single-RPC mutation limit");
-    }
-
     const std::string route = RouteKeys::InoGroup(ino);
     auto raw = store_.Get(route, MetaKeys::InodeAttr());
     if (!raw) return raw.status();
@@ -3365,6 +3469,18 @@ Status MetaEngine::ReplaceExtentsForCompaction(Ino ino,
     InodeAttr attr;
     if (!DecodeInodeAttr(*raw.value().value, attr)) {
         return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
+    }
+    const std::uint64_t slot_size = EffectiveStripeSize(attr);
+    std::vector<Extent> split_new;
+    split_new.reserve(new_extents.size());
+    for (const auto& ext : new_extents) {
+        auto pieces = data::ExtentMap::SplitToLogicalSlots(ext, slot_size);
+        split_new.insert(split_new.end(), std::make_move_iterator(pieces.begin()),
+                         std::make_move_iterator(pieces.end()));
+    }
+    if (old_extents.size() + split_new.size() > 4000U) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "compaction batch exceeds single-RPC mutation limit");
     }
     if (attr.next_extent_gen != expected_next_extent_gen) {
         return Status::Error(ErrorCode::kConflict,

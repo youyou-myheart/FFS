@@ -85,7 +85,8 @@ public:
     Result<CreatedBlob> CreateBlob(SpaceTier tier,
                                    std::string_view blob_name,
                                    std::uint32_t preallocate_chunks,
-                                   std::string_view request_id) override;
+                                   std::string_view request_id,
+                                   std::uint64_t chunk_size = 0) override;
 
     Result<std::vector<AllocatedChunk>> AllocateMoreChunks(
         std::uint64_t blob_seq_id,
@@ -141,6 +142,7 @@ private:
         SpaceId space_id = 0;
         SpaceTier tier = SpaceTier::kHotReplica;
         std::string blob_name;
+        std::uint64_t chunk_capacity = kLogicalChunkSize;
         std::uint64_t next_cursor = 1;
         bool deleted = false;
         std::vector<std::string> chunk_ids;

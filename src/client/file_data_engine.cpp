@@ -32,102 +32,149 @@ FileWriteSession::~FileWriteSession() {
     }
 }
 
-Status FileWriteSession::EnsureSegmentCreated() {
-    if (blob_seq_id_ != 0) return Status::Ok();
+std::uint64_t FileWriteSession::blob_seq_id() const noexcept {
+    for (const auto& lane : lanes_) {
+        if (lane.blob_seq_id != 0) return lane.blob_seq_id;
+    }
+    return 0;
+}
+
+std::vector<std::uint64_t> FileWriteSession::blob_seq_ids() const {
+    std::vector<std::uint64_t> ids;
+    for (const auto& lane : lanes_) {
+        if (lane.blob_seq_id != 0) ids.push_back(lane.blob_seq_id);
+    }
+    return ids;
+}
+
+std::uint64_t FileWriteSession::allocated_chunks() const noexcept {
+    std::uint64_t total = 0;
+    for (const auto& lane : lanes_) {
+        total += lane.allocated_chunks;
+    }
+    return total;
+}
+
+void FileWriteSession::EnsureLanesInitialized(const InodeAttr& attr) {
+    if (!lanes_.empty()) return;
+    const std::uint32_t raw_count = (opts_.stripe_count > 0) ? opts_.stripe_count : attr.stripe_count;
+    effective_stripe_count_ =
+        (raw_count >= 1U && raw_count <= kMaxStripeCount) ? raw_count : 1U;
+    const std::uint64_t raw_size = (opts_.stripe_size > 0) ? opts_.stripe_size : attr.stripe_size;
+    effective_stripe_size_ =
+        (raw_size >= kMinStripeSize && raw_size <= kMaxStripeSize) ? raw_size : kLogicalChunkSize;
+    lanes_.resize(effective_stripe_count_);
+    for (std::uint32_t i = 0; i < effective_stripe_count_; ++i) {
+        lanes_[i].lane_idx = i;
+    }
+}
+
+std::uint32_t FileWriteSession::LaneIndexForOffset(std::uint64_t file_offset) const noexcept {
+    if (lanes_.size() <= 1) return 0;
+    const std::uint64_t slot = file_offset / effective_stripe_size_;
+    return static_cast<std::uint32_t>(slot % lanes_.size());
+}
+
+Status FileWriteSession::EnsureLaneSegmentCreated(BlobLane& lane) {
+    if (lane.blob_seq_id != 0) return Status::Ok();
 
     const std::uint64_t seq = engine_.NextOpSeq();
-    blob_name_ = "ffs-ino-" + std::to_string(ino_) + "-" + session_id_ + "-" +
-                 engine_.InstanceId() + "-" + std::to_string(seq);
+    lane.blob_name = "ffs-ino-" + std::to_string(ino_) + "-" + session_id_ + "-L" +
+                     std::to_string(lane.lane_idx) + "-" + engine_.InstanceId() + "-" +
+                     std::to_string(seq);
     const std::string req_id = "ffs-create-seg-" + engine_.InstanceId() + "-" + std::to_string(seq);
 
     // Step 1: Persist crash-recovery intent BEFORE calling FStore CreateBlob so any crash
     // between CreateBlob and RegisterSegment can be deterministically reclaimed by GC.
     SegmentIntent intent{
-        .blob_name = blob_name_,
+        .blob_name = lane.blob_name,
         .tier = opts_.tier,
         .owner_session_id = session_id_,
         .lease_id = opts_.lease_id,
     };
     if (auto st = engine_.meta_.RecordSegmentIntent(ino_, intent); !st) {
-        blob_name_.clear();
+        lane.blob_name.clear();
         return st;
     }
 
-    // Step 2: Create single-writer FStore Segment Blob with initial preallocated chunks.
+    // Step 2: Create single-writer FStore Segment Blob with initial preallocated chunks
+    // and target chunk_size (effective_stripe_size_).
     auto created = engine_.chunks_
-                       .CreateBlobAsync(opts_.tier, blob_name_, opts_.preallocate_chunks, req_id)
+                       .CreateBlobAsync(opts_.tier, lane.blob_name, opts_.preallocate_chunks,
+                                        req_id, effective_stripe_size_)
                        .get();
     if (!created) {
-        (void)engine_.meta_.ClearSegmentIntent(ino_, blob_name_);
-        blob_name_.clear();
+        (void)engine_.meta_.ClearSegmentIntent(ino_, lane.blob_name);
+        lane.blob_name.clear();
         return created.status();
     }
 
-    blob_seq_id_ = created.value().blob_seq_id;
-    space_id_ = created.value().space_id;
-    allocated_chunks_ = created.value().chunks.size();
+    lane.blob_seq_id = created.value().blob_seq_id;
+    lane.space_id = created.value().space_id;
+    lane.allocated_chunks = created.value().chunks.size();
     for (auto& ch : created.value().chunks) {
-        ready_chunks_.push_back(std::move(ch));
+        lane.ready_chunks.push_back(std::move(ch));
     }
 
     // Step 3: Atomically register seg/<blob_seq_id> and clear seg_intent/<blob_name>.
     FileSegment seg{
-        .blob_seq_id = blob_seq_id_,
-        .space_id = space_id_,
+        .blob_seq_id = lane.blob_seq_id,
+        .space_id = lane.space_id,
         .tier = opts_.tier,
-        .blob_name = blob_name_,
+        .blob_name = lane.blob_name,
         .owner_session_id = session_id_,
         .lease_id = opts_.lease_id,
-        .allocated_chunks = allocated_chunks_,
+        .allocated_chunks = lane.allocated_chunks,
         .state = SegmentState::kActive,
     };
     if (auto st = engine_.meta_.RegisterSegment(ino_, seg); !st) {
         // File may have been unlinked concurrently; delete the unattached Blob immediately.
-        (void)engine_.chunks_.DeleteBlob(blob_seq_id_);
-        (void)engine_.meta_.ClearSegmentIntent(ino_, blob_name_);
-        blob_seq_id_ = 0;
-        ready_chunks_.clear();
-        blob_name_.clear();
+        (void)engine_.chunks_.DeleteBlob(lane.blob_seq_id);
+        (void)engine_.meta_.ClearSegmentIntent(ino_, lane.blob_name);
+        lane.blob_seq_id = 0;
+        lane.ready_chunks.clear();
+        lane.blob_name.clear();
         return st;
     }
     return Status::Ok();
 }
 
-Result<backend::AllocatedChunk> FileWriteSession::TakeNextChunk() {
-    auto batch = TakeChunkBatch(1);
+Result<backend::AllocatedChunk> FileWriteSession::TakeNextChunk(BlobLane& lane) {
+    auto batch = TakeChunkBatch(lane, 1);
     if (!batch) return batch.status();
     return std::move(batch.value()[0]);
 }
 
-Result<std::vector<backend::AllocatedChunk>> FileWriteSession::TakeChunkBatch(std::size_t count) {
+Result<std::vector<backend::AllocatedChunk>> FileWriteSession::TakeChunkBatch(BlobLane& lane,
+                                                                              std::size_t count) {
     if (count == 0) return std::vector<backend::AllocatedChunk>{};
-    if (auto st = EnsureSegmentCreated(); !st) return st;
+    if (auto st = EnsureLaneSegmentCreated(lane); !st) return st;
 
-    while (ready_chunks_.size() < count) {
-        const std::size_t missing = count - ready_chunks_.size();
+    while (lane.ready_chunks.size() < count) {
+        const std::size_t missing = count - lane.ready_chunks.size();
         const std::uint32_t batch_n = static_cast<std::uint32_t>(
             std::min<std::size_t>(1024U, std::max<std::size_t>(opts_.refill_chunks, missing)));
         const std::uint64_t seq = engine_.NextOpSeq();
         const std::string req_id =
             "ffs-refill-seg-" + engine_.InstanceId() + "-" + std::to_string(seq);
         auto more = engine_.chunks_
-                        .AllocateMoreChunksAsync(blob_seq_id_, batch_n, req_id)
+                        .AllocateMoreChunksAsync(lane.blob_seq_id, batch_n, req_id)
                         .get();
         if (!more) return more.status();
         if (more.value().empty()) {
             return Status::Error(ErrorCode::kIoError, "AllocateMoreChunks returned 0 chunks");
         }
-        allocated_chunks_ += more.value().size();
+        lane.allocated_chunks += more.value().size();
         for (auto& ch : more.value()) {
-            ready_chunks_.push_back(std::move(ch));
+            lane.ready_chunks.push_back(std::move(ch));
         }
     }
 
     std::vector<backend::AllocatedChunk> out;
     out.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
-        out.push_back(std::move(ready_chunks_.front()));
-        ready_chunks_.pop_front();
+        out.push_back(std::move(lane.ready_chunks.front()));
+        lane.ready_chunks.pop_front();
     }
     return out;
 }
@@ -171,7 +218,7 @@ Result<Extent> FileWriteSession::WritePayloadToChunk(const backend::AllocatedChu
         .crc32c = 0,
         .packed = false,
         .is_hole = false,
-        .logical_chunk_idx = file_offset / kLogicalChunkSize,
+        .logical_chunk_idx = file_offset / effective_stripe_size_,
     };
 }
 
@@ -181,30 +228,31 @@ Result<Extent> FileWriteSession::WriteSlotPayload(std::uint64_t file_offset,
         return Status::Error(ErrorCode::kInvalidArgument, "cannot write empty chunk payload");
     }
 
+    BlobLane& lane = lanes_[LaneIndexForOffset(file_offset)];
     Status last_err = Status::Error(ErrorCode::kIoError, "chunk write failed");
     for (int attempt = 0; attempt <= engine_.opts_.max_chunk_roll_retries; ++attempt) {
         bool using_active = false;
         backend::AllocatedChunk ch;
         std::uint64_t start_chunk_off = 0;
 
-        if (opts_.pack_writes_in_open_chunk && active_chunk_.has_value()) {
-            if (active_chunk_offset_ + payload.size() <= active_chunk_->capacity) {
-                ch = *active_chunk_;
-                start_chunk_off = active_chunk_offset_;
+        if (opts_.pack_writes_in_open_chunk && lane.active_chunk.has_value()) {
+            if (lane.active_chunk_offset + payload.size() <= lane.active_chunk->capacity) {
+                ch = *lane.active_chunk;
+                start_chunk_off = lane.active_chunk_offset;
                 using_active = true;
             } else {
                 // Current open chunk is full: freeze it and roll to the next preallocated chunk.
-                if (auto st = Flush(); !st) {
+                if (auto st = FlushLane(lane); !st) {
                     last_err = st;
-                    active_chunk_.reset();
-                    active_chunk_offset_ = 0;
+                    lane.active_chunk.reset();
+                    lane.active_chunk_offset = 0;
                     continue;
                 }
             }
         }
 
         if (!using_active) {
-            auto next = TakeNextChunk();
+            auto next = TakeNextChunk(lane);
             if (!next) {
                 last_err = next.status();
                 continue;
@@ -238,8 +286,8 @@ Result<Extent> FileWriteSession::WriteSlotPayload(std::uint64_t file_offset,
             // chunk and roll to the next healthy preallocated chunk (never delete the whole
             // Segment Blob since earlier chunks in it may already be committed!).
             if (using_active) {
-                active_chunk_.reset();
-                active_chunk_offset_ = 0;
+                lane.active_chunk.reset();
+                lane.active_chunk_offset = 0;
             }
             continue;
         }
@@ -250,19 +298,19 @@ Result<Extent> FileWriteSession::WriteSlotPayload(std::uint64_t file_offset,
             auto synced = engine_.chunks_.SyncChunkAsync(ch.chunk_id, new_tail).get();
             if (!synced) {
                 last_err = synced.status();
-                active_chunk_.reset();
-                active_chunk_offset_ = 0;
+                lane.active_chunk.reset();
+                lane.active_chunk_offset = 0;
                 continue;
             }
-            active_chunk_ = ch;
-            active_chunk_offset_ = new_tail;
-            if (active_chunk_offset_ >= active_chunk_->capacity) {
+            lane.active_chunk = ch;
+            lane.active_chunk_offset = new_tail;
+            if (lane.active_chunk_offset >= lane.active_chunk->capacity) {
                 auto frz = engine_.chunks_.FreezeChunkAsync(ch.chunk_id, new_tail).get();
                 if (frz) {
                     final_state = ChunkState::kFrozen;
                 }
-                active_chunk_.reset();
-                active_chunk_offset_ = 0;
+                lane.active_chunk.reset();
+                lane.active_chunk_offset = 0;
             }
         } else if (engine_.opts_.freeze_on_commit) {
             auto frz = engine_.chunks_.FreezeChunkAsync(ch.chunk_id, new_tail).get();
@@ -291,7 +339,7 @@ Result<Extent> FileWriteSession::WriteSlotPayload(std::uint64_t file_offset,
             .crc32c = 0,
             .packed = opts_.pack_writes_in_open_chunk,
             .is_hole = false,
-            .logical_chunk_idx = file_offset / kLogicalChunkSize,
+            .logical_chunk_idx = file_offset / effective_stripe_size_,
         };
     }
     return last_err;
@@ -313,6 +361,7 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
     if (attr.type != FileType::kRegular) {
         return Status::Error(ErrorCode::kIsDirectory, "cannot write to non-regular file");
     }
+    EnsureLanesInitialized(attr);
 
     const std::uint64_t end_off = offset + data.size();
     const std::uint64_t new_size = std::max(attr.size, end_off);
@@ -338,7 +387,7 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
         if (!existing) return existing.status();
         const std::string& old_bytes = existing.value();
         if (!old_bytes.empty()) {
-            if (end_off <= kLogicalChunkSize) {
+            if (end_off <= effective_stripe_size_) {
                 std::vector<std::byte> merged(static_cast<std::size_t>(new_size), std::byte{0});
                 const std::size_t copy_old =
                     std::min<std::size_t>(old_bytes.size(), static_cast<std::size_t>(attr.size));
@@ -362,21 +411,27 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
         }
     }
 
-    // Layer 1 (1:W File-Writer Segment Blob): Split write along fixed 64 MiB logical chunk slots.
+    // Layer 1 (1:M Parallel Segment Blob Lanes): Split write along effective_stripe_size_ slots.
     struct SlotSlice {
         std::uint64_t file_offset = 0;
         std::size_t data_pos = 0;
         std::size_t length = 0;
+        std::uint32_t lane_idx = 0;
     };
     std::vector<SlotSlice> slices;
     std::uint64_t cur_off = offset;
     std::size_t data_pos = 0;
     while (data_pos < data.size()) {
-        const std::uint64_t slot_idx = cur_off / kLogicalChunkSize;
-        const std::uint64_t slot_end = (slot_idx + 1) * kLogicalChunkSize;
+        const std::uint64_t slot_idx = cur_off / effective_stripe_size_;
+        const std::uint64_t slot_end = (slot_idx + 1) * effective_stripe_size_;
         const std::size_t take = static_cast<std::size_t>(
             std::min<std::uint64_t>(data.size() - data_pos, slot_end - cur_off));
-        slices.push_back(SlotSlice{.file_offset = cur_off, .data_pos = data_pos, .length = take});
+        slices.push_back(SlotSlice{
+            .file_offset = cur_off,
+            .data_pos = data_pos,
+            .length = take,
+            .lane_idx = LaneIndexForOffset(cur_off),
+        });
         cur_off += take;
         data_pos += take;
     }
@@ -384,16 +439,21 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
     std::vector<Extent> committed_extents;
     committed_extents.reserve(slices.size());
     if (slices.size() > 1 && !opts_.pack_writes_in_open_chunk) {
-        // Concurrent cross-stripe write pipeline: preallocate chunks in one batch and fan out
-        // parallel chunk writes across all target FServers simultaneously!
-        auto batch_chunks = TakeChunkBatch(slices.size());
-        if (!batch_chunks) return batch_chunks.status();
+        // Concurrent cross-stripe write pipeline: allocate chunks from each slice's target
+        // Segment Blob lane (1:M parallelism) and fan out parallel chunk writes simultaneously!
+        std::vector<backend::AllocatedChunk> slice_chunks;
+        slice_chunks.reserve(slices.size());
+        for (const auto& sl : slices) {
+            auto ch_res = TakeNextChunk(lanes_[sl.lane_idx]);
+            if (!ch_res) return ch_res.status();
+            slice_chunks.push_back(std::move(ch_res.value()));
+        }
 
         std::vector<AsyncTask<Result<Extent>>> tasks;
         tasks.reserve(slices.size());
         for (std::size_t i = 0; i < slices.size(); ++i) {
             const auto& sl = slices[i];
-            const auto ch = batch_chunks.value()[i];
+            const auto ch = slice_chunks[i];
             auto sub = data.subspan(sl.data_pos, sl.length);
             tasks.push_back(AsyncExecutor::Default().Submit(
                 [this, ch, off = sl.file_offset, sub]() {
@@ -422,7 +482,9 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
     if (detached_commit_gen != 0) {
         Gen g = detached_commit_gen;
         for (auto& ext : committed_extents) {
-            if (auto st = engine_.meta_.CommitExtentDetached(ino_, std::move(ext), g++); !st) {
+            if (auto st = engine_.meta_.CommitExtentDetached(ino_, std::move(ext), g++,
+                                                             effective_stripe_size_);
+                !st) {
                 return st;
             }
         }
@@ -442,28 +504,43 @@ Result<std::size_t> FileWriteSession::WriteString(std::uint64_t offset,
                  detached_commit_gen);
 }
 
-Status FileWriteSession::Flush() {
-    if (active_chunk_.has_value() && active_chunk_offset_ > 0) {
-        auto frz = engine_.chunks_.FreezeChunkAsync(active_chunk_->chunk_id, active_chunk_offset_).get();
-        active_chunk_.reset();
-        active_chunk_offset_ = 0;
+Status FileWriteSession::FlushLane(BlobLane& lane) {
+    if (lane.active_chunk.has_value() && lane.active_chunk_offset > 0) {
+        auto frz = engine_.chunks_.FreezeChunkAsync(lane.active_chunk->chunk_id,
+                                                    lane.active_chunk_offset)
+                       .get();
+        lane.active_chunk.reset();
+        lane.active_chunk_offset = 0;
         if (!frz) return frz.status();
     }
     return Status::Ok();
+}
+
+Status FileWriteSession::Flush() {
+    Status first_err = Status::Ok();
+    for (auto& lane : lanes_) {
+        Status st = FlushLane(lane);
+        if (!st && first_err.ok()) first_err = st;
+    }
+    return first_err;
 }
 
 Status FileWriteSession::Close() {
     if (closed_) return Status::Ok();
     Status flush_st = Flush();
     closed_ = true;
-    ready_chunks_.clear();
-    if (blob_seq_id_ != 0) {
-        Status seal_st = engine_.meta_.SealSegment(ino_, blob_seq_id_, allocated_chunks_);
-        if (!flush_st) return flush_st;
-        // Ignore kNotFound if inode was already unlinked and reclaimed.
-        if (!seal_st && seal_st.code() != ErrorCode::kNotFound) return seal_st;
+    Status first_seal_err = Status::Ok();
+    for (auto& lane : lanes_) {
+        lane.ready_chunks.clear();
+        if (lane.blob_seq_id != 0) {
+            Status seal_st = engine_.meta_.SealSegment(ino_, lane.blob_seq_id, lane.allocated_chunks);
+            if (!seal_st && seal_st.code() != ErrorCode::kNotFound && first_seal_err.ok()) {
+                first_seal_err = seal_st;
+            }
+        }
     }
-    return flush_st;
+    if (!flush_st) return flush_st;
+    return first_seal_err;
 }
 
 FileDataEngine::FileDataEngine(meta::MetaEngine& meta,
@@ -542,7 +619,11 @@ Result<BufferHandle> FileDataEngine::Read(Ino ino, std::uint64_t offset, std::si
         return out;
     }
 
-    auto exts = meta_.ListExtentsInRange(ino, offset, actual_len);
+    const std::uint64_t slot_size =
+        (attr.stripe_size >= kMinStripeSize && attr.stripe_size <= kMaxStripeSize)
+            ? attr.stripe_size
+            : kLogicalChunkSize;
+    auto exts = meta_.ListExtentsInRange(ino, offset, actual_len, slot_size);
     if (!exts) return exts.status();
     const auto segs = ExtentMap::ResolveRead(exts.value(), offset, actual_len, attr.size);
 

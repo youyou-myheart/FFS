@@ -81,6 +81,11 @@ public:
 
     Result<InodeAttr> GetAttr(Ino ino);
     Result<InodeAttr> SetAttr(Ino ino, const SetAttrRequest& req);
+    // Configures Lustre-style per-file / per-directory striping (1:M parallel Segment Blob lanes
+    // and variable logical/FStore chunk_size). Directories pass their policy down to newly created
+    // children; regular files may update stripe_count anytime and stripe_size before writing data.
+    Status SetStripe(Ino ino, const StripePolicy& policy);
+    Result<StripePolicy> GetStripe(Ino ino);
     Result<StatFsInfo> StatFs();
     Result<Dentry> Lookup(Ino parent_ino, std::string_view name);
 
@@ -126,7 +131,10 @@ public:
     Result<Gen> CommitExtentsBatch(Ino ino, std::vector<Extent> extents, std::uint64_t min_file_size);
     // N-to-1 parallel checkpoint fast path: writes ext/<slot>/<caller_commit_gen>
     // without contending on ino:<ino>/attr CAS; caller advances size once at Barrier.
-    Status CommitExtentDetached(Ino ino, Extent extent, Gen caller_commit_gen);
+    Status CommitExtentDetached(Ino ino,
+                                Extent extent,
+                                Gen caller_commit_gen,
+                                std::uint64_t stripe_size = 0);
     Status AdvanceFileSize(Ino ino, std::uint64_t min_file_size);
     // Atomically promotes an inline file out to Chunk storage, deleting ino:<ino>/inline.
     Result<Gen> PromoteInlineToExtent(Ino ino, Extent extent, std::uint64_t new_file_size);
@@ -134,7 +142,8 @@ public:
     Result<std::vector<Extent>> ListExtents(Ino ino);
     Result<std::vector<Extent>> ListExtentsInRange(Ino ino,
                                                    std::uint64_t offset,
-                                                   std::uint64_t length);
+                                                   std::uint64_t length,
+                                                   std::uint64_t stripe_size = 0);
     Status Truncate(Ino ino, std::uint64_t new_size);
     Status PunchHole(Ino ino, std::uint64_t offset, std::uint64_t length);
     Status Fallocate(Ino ino, int mode, std::uint64_t offset, std::uint64_t length);
@@ -271,6 +280,8 @@ private:
         std::uint32_t shard_count = 1;
         DirShardState state = DirShardState::kStable;
         std::uint32_t splitting_to = 0;
+        std::uint32_t stripe_count = 1;
+        std::uint64_t stripe_size = kLogicalChunkSize;
 
         std::uint32_t WriteShardCount() const noexcept {
             return (state == DirShardState::kSplitting && splitting_to > shard_count)
@@ -284,16 +295,24 @@ private:
 
     Result<DirRoutingInfo> ResolveDirRouting(Ino dir_ino);
     Result<std::uint32_t> ResolveDirShardCount(Ino dir_ino);
-    void CacheDirShardCount(Ino dir_ino, std::uint32_t shard_count);
+    void CacheDirShardCount(Ino dir_ino,
+                            std::uint32_t shard_count,
+                            std::uint32_t stripe_count = 1,
+                            std::uint64_t stripe_size = kLogicalChunkSize);
 
     // Client-local batched Inode ID range allocator (4096 IDs per superblock CAS).
     std::mutex ino_mu_;
     Ino ino_next_ = 0;
     Ino ino_limit_ = 0;
 
-    // Client-local directory shard count cache (eliminates redundant GetAttr on hot Lookup/Create).
+    // Client-local directory shard & default stripe cache (eliminates redundant GetAttr on hot Lookup/Create).
+    struct DirCacheEntry {
+        std::uint32_t shard_count = 1;
+        std::uint32_t stripe_count = 1;
+        std::uint64_t stripe_size = kLogicalChunkSize;
+    };
     std::mutex dir_cache_mu_;
-    std::unordered_map<Ino, std::uint32_t> dir_shard_cache_;
+    std::unordered_map<Ino, DirCacheEntry> dir_shard_cache_;
     std::atomic<std::uint64_t> dir_cache_hits_{0};
     std::atomic<std::uint64_t> dir_cache_misses_{0};
 
