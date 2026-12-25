@@ -3,6 +3,7 @@
 #include "backend/interfaces.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -37,6 +38,12 @@ public:
 
     Status RevokeLease(std::string_view route_key, const LeaseGuard& guard) override;
 
+    Result<WatchResponse> Watch(const WatchRequest& req) override;
+    Result<NotificationInfo> BeginNotify(const BeginNotifyRequest& req) override;
+    Result<NotificationInfo> AckNotify(const AckNotifyRequest& req) override;
+    Result<NotificationInfo> GetNotify(std::string_view route_key,
+                                       std::string_view notify_id) override;
+
 private:
     struct Receipt {
         std::string fingerprint;
@@ -49,13 +56,18 @@ private:
         std::unordered_map<std::string, Receipt> receipts;
         std::unordered_map<LeaseId, LeaseInfo> leases;
         std::unordered_map<std::string, LeaseId> lease_req_ids;
+        std::vector<WatchEvent> kv_history;
+        std::vector<WatchEvent> notify_history;
+        std::unordered_map<std::string, NotificationInfo> notifications;
     };
 
     static std::string FingerprintRequest(const ConditionalWriteRequest& req);
 
     std::mutex mu_;
+    std::condition_variable cv_;
     std::uint64_t next_lsn_ = 1;
     LeaseId next_lease_id_ = 1;
+    std::uint64_t next_notify_seq_ = 1;
     std::unordered_map<std::string, RouteGroup> groups_;
 };
 

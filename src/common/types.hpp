@@ -189,7 +189,10 @@ struct CapHolder {
     LeaseId lease_id = 0;
     Gen lease_generation = 0;
     std::uint32_t cap_mask = kCapNone;
+    std::uint64_t range_start = 0;
+    std::uint64_t range_end = UINT64_MAX;  // Inclusive; UINT64_MAX = whole file / EOF
     std::uint64_t granted_at_ns = 0;
+    std::uint64_t expires_at_ns = 0;       // 0 = no explicit TTL expiry
 };
 
 struct CapsState {
@@ -201,6 +204,9 @@ struct CapAcquireResult {
     bool granted = false;
     Epoch epoch = 0;
     std::uint32_t granted_mask = kCapNone;
+    std::uint64_t granted_start = 0;
+    std::uint64_t granted_end = UINT64_MAX;
+    std::uint64_t group_revision = 0;
     std::vector<CapHolder> conflicting_holders;
 };
 

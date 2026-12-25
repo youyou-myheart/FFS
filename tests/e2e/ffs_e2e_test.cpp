@@ -190,20 +190,74 @@ int RunPosixAcceptance(ffsys::backend::FStoreMetaAdapter& meta_store,
             "conflicting read lock rejected on real FStore");
     Require(meta.ReleaseOwnerLocks(hpc_file.value().ino, "rank-A").ok(), "release rank-A lock");
 
+    const std::string hpc_route = ffsys::RouteKeys::InoGroup(hpc_file.value().ino);
+    auto gpu0_lease = meta_store.GrantLease(hpc_route, "gpu-0", 15000, "e2e-gpu0-lease");
+    Require(gpu0_lease.ok(), "grant lease for gpu-0 on real FStore: " + gpu0_lease.status().message());
+    ffsys::backend::LeaseGuard gpu0_guard;
+    gpu0_guard.lease_id = gpu0_lease.value().lease_id;
+    gpu0_guard.generation = gpu0_lease.value().generation;
+    gpu0_guard.session_id = gpu0_lease.value().session_id;
     auto cap_a = meta.AcquireCaps(hpc_file.value().ino, ffsys::CapHolder{
                                                             .session_id = "gpu-0",
-                                                            .lease_id = 1,
+                                                            .lease_id = gpu0_lease.value().lease_id,
+                                                            .lease_generation = gpu0_lease.value().generation,
                                                             .cap_mask = ffsys::kCapDataWrite,
+                                                            .range_start = 0,
+                                                            .range_end = 4095,
                                                         });
-    Require(cap_a.ok() && cap_a.value().granted, "acquire Fw cap on real FStore");
+    Require(cap_a.ok() && cap_a.value().granted && cap_a.value().granted_start == 0 &&
+                cap_a.value().granted_end == UINT64_MAX,
+            "acquire expanded Fw cap on real FStore");
     auto cap_b = meta.AcquireCaps(hpc_file.value().ino, ffsys::CapHolder{
                                                             .session_id = "gpu-1",
                                                             .lease_id = 2,
                                                             .cap_mask = ffsys::kCapDataRead,
+                                                            .range_start = 64ULL << 20,
+                                                            .range_end = (128ULL << 20) - 1,
                                                         });
     Require(cap_b.ok() && !cap_b.value().granted && cap_b.value().conflicting_holders.size() == 1,
-            "Fr conflicts with gpu-0 Fw on real FStore");
-    Require(meta.ReleaseCaps(hpc_file.value().ino, "gpu-0").ok(), "release Fw cap");
+            "Fr conflicts with gpu-0 expanded Fw on real FStore");
+    Require(meta.ReleaseCaps(hpc_file.value().ino, "gpu-0", ffsys::kCapDataWrite,
+                             64ULL << 20, (128ULL << 20) - 1)
+                .ok(),
+            "sub-range split Fw cap on real FStore");
+    auto cap_b2 = meta.AcquireCaps(hpc_file.value().ino, ffsys::CapHolder{
+                                                             .session_id = "gpu-1",
+                                                             .lease_id = 2,
+                                                             .cap_mask = ffsys::kCapDataWrite,
+                                                             .range_start = 64ULL << 20,
+                                                             .range_end = (128ULL << 20) - 1,
+                                                         });
+    Require(cap_b2.ok() && cap_b2.value().granted &&
+                cap_b2.value().granted_start == (64ULL << 20) &&
+                cap_b2.value().granted_end == (128ULL << 20) - 1,
+            "parallel non-overlapping Fw cap granted to gpu-1 on real FStore");
+    ffsys::backend::BeginNotifyRequest nreq;
+    nreq.route_key = hpc_route;
+    nreq.request_id = "e2e-cap-revoke-1";
+    nreq.topic = ffsys::meta::MetaEngine::CapRevokeTopic(hpc_file.value().ino);
+    nreq.payload = ffsys::meta::MetaEngine::EncodeCapRevokeMessage({
+        .ino = hpc_file.value().ino,
+        .range_start = 0,
+        .range_end = 4095,
+        .revoke_mask = ffsys::kCapDataWrite,
+    });
+    nreq.targets.push_back(ffsys::backend::NotifyTarget{
+        .lease_id = gpu0_lease.value().lease_id,
+        .generation = gpu0_lease.value().generation,
+    });
+    nreq.timeout_ms = 5000;
+    auto ninfo = meta_store.BeginNotify(nreq);
+    Require(ninfo.ok() && !ninfo.value().notify_id.empty(),
+            "BeginNotify on real FStore: " + ninfo.status().message());
+    ffsys::backend::AckNotifyRequest areq;
+    areq.route_key = nreq.route_key;
+    areq.notify_id = ninfo.value().notify_id;
+    areq.lease = gpu0_guard;
+    areq.result = "ok";
+    Require(meta_store.AckNotify(areq).ok(), "AckNotify on real FStore");
+    Require(meta.ReleaseCaps(hpc_file.value().ino, "gpu-0").ok(), "release gpu-0 Fw cap");
+    Require(meta.ReleaseCaps(hpc_file.value().ino, "gpu-1").ok(), "release gpu-1 Fw cap");
 
     auto tiered = worker.TierFileToColdEc(hpc_file.value().ino);
     Require(tiered.ok() && tiered.value(),

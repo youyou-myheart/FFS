@@ -1,4 +1,5 @@
 #include "fuse/ffs_fuse.hpp"
+#include "common/encoding.hpp"
 #include "common/metrics.hpp"
 
 #include <cerrno>
@@ -335,6 +336,57 @@ Status FuseFrontend::Flock(std::uint64_t fh, int op) {
         return meta_.SetPosixLock(handle->ino, lk, false);
     }
     return Status::Error(ErrorCode::kInvalidArgument, "unsupported flock operation");
+}
+
+Status FuseFrontend::HandleCapRevoke(const meta::MetaEngine::CapRevokeMessage& msg,
+                                     std::string_view session_id,
+                                     std::optional<backend::LeaseGuard> lease,
+                                     std::string_view notify_id) {
+    if (msg.ino == 0 || session_id.empty()) {
+        return Status::Error(ErrorCode::kInvalidArgument, "invalid cap revoke message");
+    }
+
+    // 1. Collect all open handles for this inode and flush dirty writers when write/attr caps are revoked.
+    if ((msg.revoke_mask & (kCapDataWrite | kCapStatWrite)) != 0) {
+        std::vector<std::shared_ptr<OpenHandle>> matching;
+        {
+            std::lock_guard<std::mutex> lock(handles_mu_);
+            for (const auto& [fh, h] : handles_) {
+                (void)fh;
+                if (h && h->ino == msg.ino) {
+                    matching.push_back(h);
+                }
+            }
+        }
+        for (const auto& h : matching) {
+            std::lock_guard<std::mutex> io_lock(h->io_mu);
+            if (h->writer) {
+                auto fl = h->writer->Flush();
+                if (!fl.ok()) return fl;
+            }
+        }
+    }
+
+    // 2. Drop stale client-side metadata cache for this inode.
+    meta_.InvalidateInodeMetaCache(msg.ino);
+
+    // 3. Shrink/Split or release the revoked byte range from FMeta.
+    auto rel = meta_.ReleaseCaps(msg.ino, session_id, msg.revoke_mask, msg.range_start, msg.range_end);
+    if (!rel.ok()) return rel;
+
+    // 4. Acknowledge the FMeta notification if notify_id + lease were provided.
+    if (lease.has_value() && !notify_id.empty()) {
+        backend::AckNotifyRequest ack;
+        ack.route_key = RouteKeys::InoGroup(msg.ino);
+        ack.notify_id = std::string(notify_id);
+        ack.lease = *lease;
+        ack.result = "ok";
+        auto ack_st = meta_.Store().AckNotify(ack);
+        if (!ack_st.ok() && ack_st.status().code() != ErrorCode::kNotSupported) {
+            return ack_st.status();
+        }
+    }
+    return Status::Ok();
 }
 
 #ifdef FFS_ENABLE_FUSE

@@ -100,6 +100,73 @@ struct LeaseInfo {
     bool active = false;
 };
 
+enum class WatchDomain : std::uint8_t {
+    kKv = 0,
+    kNotifications = 1,
+    kLeases = 2,
+};
+
+struct WatchRequest {
+    std::string route_key;
+    std::string prefix;
+    WatchDomain domain = WatchDomain::kKv;
+    std::uint64_t from_revision = 0;
+    std::uint32_t limit = 64;
+    std::uint32_t wait_ms = 1000;
+};
+
+struct WatchEvent {
+    KvMutation::Op op = KvMutation::Op::kPut;
+    std::string key;
+    std::string value;
+    std::uint64_t revision = 0;
+};
+
+struct WatchResponse {
+    std::uint64_t revision = 0;
+    std::uint64_t next_revision = 0;
+    bool more = false;
+    std::vector<WatchEvent> events;
+};
+
+struct NotifyTarget {
+    LeaseId lease_id = 0;
+    Gen generation = 0;
+};
+
+enum class NotifyState : std::uint8_t {
+    kPending = 0,
+    kComplete = 1,
+    kTargetExpired = 2,
+    kTimedOut = 3,
+};
+
+struct NotificationInfo {
+    std::string notify_id;
+    std::string topic;
+    std::string payload;
+    NotifyState state = NotifyState::kPending;
+    std::uint64_t revision = 0;
+    std::vector<NotifyTarget> targets;
+    std::vector<std::string> acked_sessions;
+};
+
+struct BeginNotifyRequest {
+    std::string route_key;
+    std::string request_id;
+    std::string topic;
+    std::string payload;
+    std::vector<NotifyTarget> targets;
+    std::uint32_t timeout_ms = 3000;
+};
+
+struct AckNotifyRequest {
+    std::string route_key;
+    std::string notify_id;
+    LeaseGuard lease;
+    std::string result;
+};
+
 // Metadata & coordination contract (mirrors FStore FMeta DistributedClient).
 class IMetaStore {
 public:
@@ -125,6 +192,24 @@ public:
                                          std::string_view request_id) = 0;
 
     virtual Status RevokeLease(std::string_view route_key, const LeaseGuard& guard) = 0;
+
+    // FStore FMeta Watch & Notify coordination primitives (zero-polling wakeup & active Cap Revoke).
+    virtual Result<WatchResponse> Watch(const WatchRequest& /*req*/) {
+        return Status::Error(ErrorCode::kNotSupported, "Watch not implemented by backend");
+    }
+
+    virtual Result<NotificationInfo> BeginNotify(const BeginNotifyRequest& /*req*/) {
+        return Status::Error(ErrorCode::kNotSupported, "BeginNotify not implemented by backend");
+    }
+
+    virtual Result<NotificationInfo> AckNotify(const AckNotifyRequest& /*req*/) {
+        return Status::Error(ErrorCode::kNotSupported, "AckNotify not implemented by backend");
+    }
+
+    virtual Result<NotificationInfo> GetNotify(std::string_view /*route_key*/,
+                                               std::string_view /*notify_id*/) {
+        return Status::Error(ErrorCode::kNotSupported, "GetNotify not implemented by backend");
+    }
 
     // Async primary entry points aligning with FStore's C++20 async SDK.
     virtual AsyncTask<Result<KvGetResponse>> GetAsync(std::string route_key,

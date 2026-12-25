@@ -87,6 +87,14 @@ public:
     Status SetLock(Ino ino, const PosixLock& lock, bool unlock = false, bool sleep = false);
     Status Flock(std::uint64_t fh, int op);
 
+    // Active Range-Cap Revoke handler: flushes open dirty writers for msg.ino,
+    // invalidates local MetaCache, shrinks/releases the revoked byte range, and
+    // optionally sends AckNotify back to FMeta.
+    Status HandleCapRevoke(const meta::MetaEngine::CapRevokeMessage& msg,
+                           std::string_view session_id,
+                           std::optional<backend::LeaseGuard> lease = std::nullopt,
+                           std::string_view notify_id = {});
+
     std::size_t OpenHandleCount() const;
 
     // Mounts mountpoint and runs the multithreaded FUSE3 low-level event loop (Linux only).

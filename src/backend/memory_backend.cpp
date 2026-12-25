@@ -3,6 +3,7 @@
 #include "common/encoding.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace ffsys::backend {
@@ -159,17 +160,32 @@ Result<ConditionalWriteResponse> InMemoryMetaStore::ConditionalWrite(
 
     resp.lsn = next_lsn_++;
     if (resp.matched) {
+        ++group.revision;
         for (const auto& mut : req.mutations) {
             if (mut.op == KvMutation::Op::kPut) {
                 group.kv[mut.key] = mut.value;
             } else {
                 group.kv.erase(mut.key);
             }
+            group.kv_history.push_back(WatchEvent{
+                .op = mut.op,
+                .key = mut.key,
+                .value = (mut.op == KvMutation::Op::kPut) ? mut.value : std::string{},
+                .revision = group.revision,
+            });
         }
-        ++group.revision;
+        // Keep bounded history in memory for long-running tests.
+        if (group.kv_history.size() > 4096) {
+            group.kv_history.erase(group.kv_history.begin(),
+                                   group.kv_history.begin() +
+                                       static_cast<std::ptrdiff_t>(group.kv_history.size() - 2048));
+        }
     }
     resp.group_revision = group.revision;
     group.receipts[req.request_id] = Receipt{fp, resp};
+    if (resp.matched) {
+        cv_.notify_all();
+    }
     return resp;
 }
 
@@ -216,7 +232,120 @@ Status InMemoryMetaStore::RevokeLease(std::string_view route_key, const LeaseGua
         return Status::Error(ErrorCode::kConflict, "lease identity mismatch");
     }
     lease_it->second.active = false;
+    cv_.notify_all();
     return Status::Ok();
+}
+
+Result<WatchResponse> InMemoryMetaStore::Watch(const WatchRequest& req) {
+    if (req.route_key.empty()) {
+        return Status::Error(ErrorCode::kInvalidArgument, "Watch requires route_key");
+    }
+    std::unique_lock<std::mutex> lock(mu_);
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(req.wait_ms);
+
+    auto collect = [&]() -> std::vector<WatchEvent> {
+        std::vector<WatchEvent> out;
+        auto it = groups_.find(req.route_key);
+        if (it == groups_.end()) return out;
+        const auto& hist = (req.domain == WatchDomain::kNotifications) ? it->second.notify_history
+                                                                       : it->second.kv_history;
+        for (const auto& ev : hist) {
+            if (ev.revision < req.from_revision) continue;
+            if (!req.prefix.empty() && !ev.key.starts_with(req.prefix)) continue;
+            out.push_back(ev);
+            if (out.size() >= req.limit) break;
+        }
+        return out;
+    };
+
+    std::vector<WatchEvent> events = collect();
+    while (events.empty() && std::chrono::steady_clock::now() < deadline) {
+        cv_.wait_until(lock, deadline);
+        events = collect();
+    }
+
+    WatchResponse resp;
+    if (auto it = groups_.find(req.route_key); it != groups_.end()) {
+        resp.revision = it->second.revision;
+    }
+    resp.next_revision = events.empty() ? std::max(req.from_revision, resp.revision + 1)
+                                        : (events.back().revision + 1);
+    resp.events = std::move(events);
+    return resp;
+}
+
+Result<NotificationInfo> InMemoryMetaStore::BeginNotify(const BeginNotifyRequest& req) {
+    if (req.route_key.empty() || req.topic.empty()) {
+        return Status::Error(ErrorCode::kInvalidArgument, "BeginNotify requires route_key and topic");
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    auto& group = groups_[req.route_key];
+    ++group.revision;
+
+    NotificationInfo info;
+    info.notify_id = "n-" + std::to_string(next_notify_seq_++);
+    info.topic = req.topic;
+    info.payload = req.payload;
+    info.targets = req.targets;
+    info.state = req.targets.empty() ? NotifyState::kComplete : NotifyState::kPending;
+    info.revision = group.revision;
+    group.notifications[info.notify_id] = info;
+    // Publish on notify_history with key = topic + "|" + notify_id so Watch(kNotifications, prefix=topic) wakes up!
+    group.notify_history.push_back(WatchEvent{
+        .op = KvMutation::Op::kPut,
+        .key = req.topic + "|" + info.notify_id,
+        .value = req.payload,
+        .revision = group.revision,
+    });
+    if (group.notify_history.size() > 2048) {
+        group.notify_history.erase(group.notify_history.begin(),
+                                   group.notify_history.begin() +
+                                       static_cast<std::ptrdiff_t>(group.notify_history.size() - 1024));
+    }
+    cv_.notify_all();
+    return info;
+}
+
+Result<NotificationInfo> InMemoryMetaStore::AckNotify(const AckNotifyRequest& req) {
+    if (req.route_key.empty() || req.notify_id.empty()) {
+        return Status::Error(ErrorCode::kInvalidArgument, "AckNotify requires route_key and notify_id");
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    auto git = groups_.find(req.route_key);
+    if (git == groups_.end()) {
+        return Status::Error(ErrorCode::kNotFound, "route_key not found");
+    }
+    auto nit = git->second.notifications.find(req.notify_id);
+    if (nit == git->second.notifications.end()) {
+        return Status::Error(ErrorCode::kNotFound, "notification not found");
+    }
+    auto& info = nit->second;
+    if (std::find(info.acked_sessions.begin(), info.acked_sessions.end(), req.lease.session_id) ==
+        info.acked_sessions.end()) {
+        info.acked_sessions.push_back(req.lease.session_id);
+    }
+    if (info.acked_sessions.size() >= info.targets.size()) {
+        info.state = NotifyState::kComplete;
+    }
+    ++git->second.revision;
+    info.revision = git->second.revision;
+    cv_.notify_all();
+    return info;
+}
+
+Result<NotificationInfo> InMemoryMetaStore::GetNotify(std::string_view route_key,
+                                                      std::string_view notify_id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto git = groups_.find(std::string(route_key));
+    if (git == groups_.end()) {
+        return Status::Error(ErrorCode::kNotFound, "route_key not found");
+    }
+    auto nit = git->second.notifications.find(std::string(notify_id));
+    if (nit == git->second.notifications.end()) {
+        return Status::Error(ErrorCode::kNotFound, "notification not found");
+    }
+    return nit->second;
 }
 
 InMemoryChunkEngine::InMemoryChunkEngine(std::uint64_t default_chunk_capacity)

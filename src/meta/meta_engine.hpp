@@ -152,10 +152,36 @@ public:
     Status ReleaseOwnerLocks(Ino ino, std::string_view owner_id);
     Result<std::vector<PosixLock>> ListPosixLocks(Ino ino);
 
-    // Distributed client capability negotiation (Fs/Fx/Fr/Fw/Fi) under ino:<ino>/caps.
-    Result<CapAcquireResult> AcquireCaps(Ino ino, const CapHolder& requester);
-    Status ReleaseCaps(Ino ino, std::string_view session_id, std::uint32_t release_mask = 0xFFFFFFFFU);
+    // Distributed Range-Caps capability negotiation (Fs/Fx/Fr/Fw/Fi) under ino:<ino>/caps.
+    // Supports Lustre-LDLM-style byte-range grants, Lock Expansion when uncontended,
+    // sub-range Shrink/Split on release, and active FMeta Watch/Notify Revoke coordination.
+    Result<CapAcquireResult> AcquireCaps(Ino ino,
+                                         const CapHolder& requester,
+                                         bool allow_expansion = true);
+    Result<CapAcquireResult> AcquireCapsWithRevoke(Ino ino,
+                                                   const CapHolder& requester,
+                                                   std::uint32_t timeout_ms = 3000,
+                                                   bool allow_expansion = true);
+    Status ReleaseCaps(Ino ino,
+                       std::string_view session_id,
+                       std::uint32_t release_mask = 0xFFFFFFFFU,
+                       std::uint64_t range_start = 0,
+                       std::uint64_t range_end = UINT64_MAX);
     Result<CapsState> GetCapsState(Ino ino);
+
+    // Structured payload for FMeta BeginNotify/Watch Range-Cap revoke messages.
+    struct CapRevokeMessage {
+        Ino ino = 0;
+        std::uint64_t range_start = 0;
+        std::uint64_t range_end = UINT64_MAX;
+        std::uint32_t revoke_mask = kCapNone;
+    };
+    static std::string EncodeCapRevokeMessage(const CapRevokeMessage& msg);
+    static bool DecodeCapRevokeMessage(std::string_view raw, CapRevokeMessage& out);
+    static std::string CapRevokeTopic(Ino ino);
+
+    // Exposes underlying store for coordination/Watch loops (e.g. FuseFrontend revoke listener).
+    backend::IMetaStore& Store() noexcept { return store_; }
 
     // Caps-driven client-side metadata cache (sub-microsecond GetAttr & Lookup).
     void ConfigureMetaCache(MetaCacheOptions opts);

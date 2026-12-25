@@ -280,9 +280,11 @@ bool DecodePosixLocks(std::string_view raw, std::vector<PosixLock>& locks) {
     return true;
 }
 
+constexpr std::uint32_t kCapsRangeCodecVersion = 3;
+
 std::string EncodeCapsState(const CapsState& cs) {
     std::string out;
-    AppendU32(out, kCodecVersion);
+    AppendU32(out, kCapsRangeCodecVersion);
     AppendU64(out, cs.epoch);
     AppendU32(out, static_cast<std::uint32_t>(cs.holders.size()));
     for (const auto& h : cs.holders) {
@@ -290,7 +292,10 @@ std::string EncodeCapsState(const CapsState& cs) {
         AppendU64(out, h.lease_id);
         AppendU64(out, h.lease_generation);
         AppendU32(out, h.cap_mask);
+        AppendU64(out, h.range_start);
+        AppendU64(out, h.range_end);
         AppendU64(out, h.granted_at_ns);
+        AppendU64(out, h.expires_at_ns);
     }
     return out;
 }
@@ -298,7 +303,8 @@ std::string EncodeCapsState(const CapsState& cs) {
 bool DecodeCapsState(std::string_view raw, CapsState& cs) {
     Reader r(raw);
     std::uint32_t ver = 0, count = 0;
-    if (!r.ReadU32(ver) || ver != kCodecVersion || !r.ReadU64(cs.epoch) || !r.ReadU32(count)) {
+    if (!r.ReadU32(ver) || (ver != kCodecVersion && ver != kCapsRangeCodecVersion) ||
+        !r.ReadU64(cs.epoch) || !r.ReadU32(count)) {
         return false;
     }
     cs.holders.clear();
@@ -306,13 +312,28 @@ bool DecodeCapsState(std::string_view raw, CapsState& cs) {
     for (std::uint32_t i = 0; i < count; ++i) {
         CapHolder h;
         if (!r.ReadStr(h.session_id) || !r.ReadU64(h.lease_id) ||
-            !r.ReadU64(h.lease_generation) || !r.ReadU32(h.cap_mask) ||
-            !r.ReadU64(h.granted_at_ns)) {
+            !r.ReadU64(h.lease_generation) || !r.ReadU32(h.cap_mask)) {
             return false;
+        }
+        if (ver == kCapsRangeCodecVersion) {
+            if (!r.ReadU64(h.range_start) || !r.ReadU64(h.range_end) ||
+                !r.ReadU64(h.granted_at_ns) || !r.ReadU64(h.expires_at_ns)) {
+                return false;
+            }
+        } else {
+            if (!r.ReadU64(h.granted_at_ns)) return false;
+            h.range_start = 0;
+            h.range_end = UINT64_MAX;
+            h.expires_at_ns = 0;
         }
         cs.holders.push_back(std::move(h));
     }
     return true;
+}
+
+bool ByteRangesOverlap(std::uint64_t a_start, std::uint64_t a_end,
+                       std::uint64_t b_start, std::uint64_t b_end) noexcept {
+    return a_start <= b_end && b_start <= a_end;
 }
 
 bool LocksOverlap(const PosixLock& a, const PosixLock& b) noexcept {
@@ -3757,9 +3778,36 @@ Result<CapsState> MetaEngine::GetCapsState(Ino ino) {
     return cs;
 }
 
-Result<CapAcquireResult> MetaEngine::AcquireCaps(Ino ino, const CapHolder& requester) {
+std::string MetaEngine::EncodeCapRevokeMessage(const CapRevokeMessage& msg) {
+    std::string out;
+    AppendU32(out, 1U);
+    AppendU64(out, msg.ino);
+    AppendU64(out, msg.range_start);
+    AppendU64(out, msg.range_end);
+    AppendU32(out, msg.revoke_mask);
+    return out;
+}
+
+bool MetaEngine::DecodeCapRevokeMessage(std::string_view raw, CapRevokeMessage& out) {
+    Reader r(raw);
+    std::uint32_t ver = 0;
+    return r.ReadU32(ver) && ver == 1U && r.ReadU64(out.ino) &&
+           r.ReadU64(out.range_start) && r.ReadU64(out.range_end) &&
+           r.ReadU32(out.revoke_mask);
+}
+
+std::string MetaEngine::CapRevokeTopic(Ino ino) {
+    return "ffs/revoke/" + EncodeBe64Hex(ino);
+}
+
+Result<CapAcquireResult> MetaEngine::AcquireCaps(Ino ino,
+                                                 const CapHolder& requester,
+                                                 bool allow_expansion) {
     if (requester.session_id.empty() || requester.cap_mask == kCapNone) {
         return Status::Error(ErrorCode::kInvalidArgument, "session_id and cap_mask required");
+    }
+    if (requester.range_start > requester.range_end) {
+        return Status::Error(ErrorCode::kInvalidArgument, "invalid cap byte range");
     }
     const std::string route = RouteKeys::InoGroup(ino);
     const std::string key = MetaKeys::Caps();
@@ -3767,6 +3815,7 @@ Result<CapAcquireResult> MetaEngine::AcquireCaps(Ino ino, const CapHolder& reque
     for (int attempt = 0; attempt < 8; ++attempt) {
         auto raw = store_.Get(route, key);
         if (!raw) return raw.status();
+        const std::uint64_t cur_rev = raw.value().group_revision;
         CapsState cs;
         const bool existed = raw.value().value.has_value();
         if (existed && !raw.value().value->empty()) {
@@ -3775,10 +3824,23 @@ Result<CapAcquireResult> MetaEngine::AcquireCaps(Ino ino, const CapHolder& reque
             }
         }
 
+        // Prune expired lease holders so dead/partitioned clients never stall the file.
+        const std::uint64_t now = NowNs();
+        std::vector<CapHolder> live_holders;
+        live_holders.reserve(cs.holders.size());
+        for (auto& h : cs.holders) {
+            if (h.expires_at_ns != 0 && h.expires_at_ns <= now) continue;
+            live_holders.push_back(std::move(h));
+        }
+        cs.holders = std::move(live_holders);
+
+        // Check byte-range + capability conflict against other sessions.
         std::vector<CapHolder> conflicts;
         for (const auto& h : cs.holders) {
             if (h.session_id == requester.session_id) continue;
-            if (CapsConflict(h.cap_mask, requester.cap_mask)) {
+            if (!CapsConflict(h.cap_mask, requester.cap_mask)) continue;
+            if (ByteRangesOverlap(h.range_start, h.range_end,
+                                  requester.range_start, requester.range_end)) {
                 conflicts.push_back(h);
             }
         }
@@ -3787,26 +3849,55 @@ Result<CapAcquireResult> MetaEngine::AcquireCaps(Ino ino, const CapHolder& reque
                 .granted = false,
                 .epoch = cs.epoch,
                 .granted_mask = kCapNone,
+                .granted_start = 0,
+                .granted_end = 0,
+                .group_revision = cur_rev,
                 .conflicting_holders = std::move(conflicts),
             };
         }
 
-        bool found = false;
+        // Lustre-LDLM-style Lock Expansion: when uncontended (or bounded by non-overlapping
+        // conflicting holders), expand the grant as wide as safely possible so subsequent
+        // sequential I/O requires 0 metadata RPCs!
+        std::uint64_t grant_start = requester.range_start;
+        std::uint64_t grant_end = requester.range_end;
+        if (allow_expansion) {
+            std::uint64_t exp_start = 0;
+            std::uint64_t exp_end = UINT64_MAX;
+            for (const auto& h : cs.holders) {
+                if (h.session_id == requester.session_id) continue;
+                if (!CapsConflict(h.cap_mask, requester.cap_mask)) continue;
+                if (h.range_end < requester.range_start) {
+                    exp_start = std::max(exp_start, h.range_end + 1);
+                } else if (h.range_start > requester.range_end) {
+                    exp_end = std::min(exp_end, h.range_start - 1);
+                }
+            }
+            grant_start = exp_start;
+            grant_end = exp_end;
+        }
+
+        // Merge with an identical-range entry for this session if present, else append.
+        bool merged = false;
         std::uint32_t final_mask = requester.cap_mask;
         for (auto& h : cs.holders) {
-            if (h.session_id == requester.session_id) {
+            if (h.session_id == requester.session_id &&
+                h.range_start == grant_start && h.range_end == grant_end) {
                 h.cap_mask |= requester.cap_mask;
                 h.lease_id = requester.lease_id;
                 h.lease_generation = requester.lease_generation;
-                h.granted_at_ns = NowNs();
+                h.granted_at_ns = now;
+                h.expires_at_ns = requester.expires_at_ns;
                 final_mask = h.cap_mask;
-                found = true;
+                merged = true;
                 break;
             }
         }
-        if (!found) {
+        if (!merged) {
             CapHolder copy = requester;
-            copy.granted_at_ns = NowNs();
+            copy.range_start = grant_start;
+            copy.range_end = grant_end;
+            copy.granted_at_ns = now;
             cs.holders.push_back(std::move(copy));
         }
         ++cs.epoch;
@@ -3841,6 +3932,9 @@ Result<CapAcquireResult> MetaEngine::AcquireCaps(Ino ino, const CapHolder& reque
                 .granted = true,
                 .epoch = cs.epoch,
                 .granted_mask = final_mask,
+                .granted_start = grant_start,
+                .granted_end = grant_end,
+                .group_revision = wr.value().group_revision,
                 .conflicting_holders = {},
             };
         }
@@ -3851,9 +3945,76 @@ Result<CapAcquireResult> MetaEngine::AcquireCaps(Ino ino, const CapHolder& reque
     return Status::Error(ErrorCode::kConflict, "contention acquiring caps");
 }
 
-Status MetaEngine::ReleaseCaps(Ino ino, std::string_view session_id, std::uint32_t release_mask) {
+Result<CapAcquireResult> MetaEngine::AcquireCapsWithRevoke(Ino ino,
+                                                           const CapHolder& requester,
+                                                           std::uint32_t timeout_ms,
+                                                           bool allow_expansion) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const std::string route = RouteKeys::InoGroup(ino);
+    bool notified = false;
+
+    while (true) {
+        auto acq = AcquireCaps(ino, requester, allow_expansion);
+        if (!acq) return acq.status();
+        if (acq.value().granted) return acq;
+
+        // Send active FMeta BeginNotify revoke to conflicting holders on first conflict.
+        if (!notified && !acq.value().conflicting_holders.empty()) {
+            notified = true;
+            backend::BeginNotifyRequest nreq;
+            nreq.route_key = route;
+            nreq.request_id = NextRequestId("cap-revoke");
+            nreq.topic = CapRevokeTopic(ino);
+            nreq.payload = EncodeCapRevokeMessage(CapRevokeMessage{
+                .ino = ino,
+                .range_start = requester.range_start,
+                .range_end = requester.range_end,
+                .revoke_mask = requester.cap_mask | kCapDataWrite | kCapDataRead,
+            });
+            nreq.timeout_ms = timeout_ms;
+            for (const auto& h : acq.value().conflicting_holders) {
+                if (h.lease_id != 0) {
+                    nreq.targets.push_back(backend::NotifyTarget{
+                        .lease_id = h.lease_id,
+                        .generation = h.lease_generation,
+                    });
+                }
+            }
+            // Best-effort notify (even if targets is empty, notify_history still carries the topic).
+            (void)store_.BeginNotify(nreq);
+        }
+
+        const auto now_tp = std::chrono::steady_clock::now();
+        if (now_tp >= deadline) {
+            return acq;  // Return last conflict state on timeout.
+        }
+        const auto rem_ms = static_cast<std::uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now_tp).count());
+        const auto w = store_.Watch(backend::WatchRequest{
+            .route_key = route,
+            .prefix = MetaKeys::Caps(),
+            .domain = backend::WatchDomain::kKv,
+            .from_revision = acq.value().group_revision + 1,
+            .limit = 16,
+            .wait_ms = std::min<std::uint32_t>(rem_ms, 500U),
+        });
+        if (!w && w.status().code() == ErrorCode::kNotSupported) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+}
+
+Status MetaEngine::ReleaseCaps(Ino ino,
+                               std::string_view session_id,
+                               std::uint32_t release_mask,
+                               std::uint64_t range_start,
+                               std::uint64_t range_end) {
     InvalidateInodeMetaCache(ino);
     if (session_id.empty()) return Status::Ok();
+    if (range_start > range_end) {
+        return Status::Error(ErrorCode::kInvalidArgument, "invalid release cap range");
+    }
     const std::string route = RouteKeys::InoGroup(ino);
     const std::string key = MetaKeys::Caps();
 
@@ -3869,18 +4030,39 @@ Status MetaEngine::ReleaseCaps(Ino ino, std::string_view session_id, std::uint32
         }
 
         std::vector<CapHolder> remaining;
-        remaining.reserve(cs.holders.size());
+        remaining.reserve(cs.holders.size() + 2);
         bool changed = false;
         for (auto& h : cs.holders) {
-            if (h.session_id == session_id) {
-                const std::uint32_t next_mask = h.cap_mask & ~release_mask;
-                if (next_mask != h.cap_mask) changed = true;
-                if (next_mask != kCapNone) {
-                    h.cap_mask = next_mask;
-                    remaining.push_back(std::move(h));
-                }
-            } else {
+            if (h.session_id != session_id ||
+                !ByteRangesOverlap(h.range_start, h.range_end, range_start, range_end)) {
                 remaining.push_back(std::move(h));
+                continue;
+            }
+            const std::uint32_t next_mask = h.cap_mask & ~release_mask;
+            if (next_mask == h.cap_mask) {
+                remaining.push_back(std::move(h));
+                continue;
+            }
+            changed = true;
+            // Preserve non-overlapping left remainder [h.range_start, range_start - 1].
+            if (h.range_start < range_start) {
+                CapHolder left = h;
+                left.range_end = range_start - 1;
+                remaining.push_back(std::move(left));
+            }
+            // Overlapping middle slice with reduced capability mask (if any bits remain).
+            if (next_mask != kCapNone) {
+                CapHolder mid = h;
+                mid.range_start = std::max(h.range_start, range_start);
+                mid.range_end = std::min(h.range_end, range_end);
+                mid.cap_mask = next_mask;
+                remaining.push_back(std::move(mid));
+            }
+            // Preserve non-overlapping right remainder [range_end + 1, h.range_end].
+            if (h.range_end > range_end && range_end < UINT64_MAX) {
+                CapHolder right = h;
+                right.range_start = range_end + 1;
+                remaining.push_back(std::move(right));
             }
         }
         if (!changed) return Status::Ok();
@@ -4049,17 +4231,37 @@ Status MetaEngine::SetPosixLockBlocking(Ino ino,
                                         std::uint32_t timeout_ms) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    std::uint32_t backoff_ms = 1;
+    const std::string route = RouteKeys::InoGroup(ino);
+    std::uint32_t fallback_backoff_ms = 1;
+
     while (true) {
+        auto pre = store_.Get(route, MetaKeys::PosixLockTable());
+        const std::uint64_t cur_rev = pre.ok() ? pre.value().group_revision : 0;
+
         auto st = SetPosixLock(ino, lock, false);
         if (st.ok() || st.code() != ErrorCode::kConflict) {
             return st;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
+        const auto now_tp = std::chrono::steady_clock::now();
+        if (now_tp >= deadline) {
             return Status::Error(ErrorCode::kTimeout, "timed out waiting for POSIX lock");
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
-        backoff_ms = std::min<std::uint32_t>(10U, backoff_ms * 2U);
+        const auto rem_ms = static_cast<std::uint32_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now_tp).count());
+
+        // Zero-polling event wakeup via FMeta Watch on ino:<ino>/locks!
+        auto w = store_.Watch(backend::WatchRequest{
+            .route_key = route,
+            .prefix = MetaKeys::PosixLockTable(),
+            .domain = backend::WatchDomain::kKv,
+            .from_revision = cur_rev + 1,
+            .limit = 16,
+            .wait_ms = std::min<std::uint32_t>(rem_ms, 500U),
+        });
+        if (!w && w.status().code() == ErrorCode::kNotSupported) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(fallback_backoff_ms));
+            fallback_backoff_ms = std::min<std::uint32_t>(10U, fallback_backoff_ms * 2U);
+        }
     }
 }
 

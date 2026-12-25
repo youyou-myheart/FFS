@@ -319,6 +319,142 @@ Status FStoreMetaAdapter::RevokeLease(std::string_view route_key, const LeaseGua
     }
 }
 
+namespace {
+NotificationInfo FromWireNotification(const ::fstore::meta::v1::NotifyResponse& resp) {
+    NotificationInfo info;
+    const auto& n = resp.notification();
+    info.notify_id = n.id();
+    info.topic = n.topic();
+    info.payload = n.payload();
+    info.revision = resp.revision();
+    switch (n.state()) {
+        case ::fstore::meta::v1::Notification::COMPLETE:
+            info.state = NotifyState::kComplete;
+            break;
+        case ::fstore::meta::v1::Notification::TARGET_EXPIRED:
+            info.state = NotifyState::kTargetExpired;
+            break;
+        case ::fstore::meta::v1::Notification::TIMED_OUT:
+            info.state = NotifyState::kTimedOut;
+            break;
+        default:
+            info.state = NotifyState::kPending;
+            break;
+    }
+    for (const auto& t : n.targets()) {
+        info.targets.push_back(NotifyTarget{.lease_id = t.lease_id(), .generation = t.generation()});
+    }
+    for (const auto& a : n.acknowledgements()) {
+        info.acked_sessions.push_back(a.session_id());
+    }
+    return info;
+}
+}  // namespace
+
+Result<WatchResponse> FStoreMetaAdapter::Watch(const WatchRequest& req) {
+    try {
+        auto& cli = impl_->Client(config_);
+        const std::uint32_t shard_id = cli.ShardFor(req.route_key);
+        ::fstore::meta::v1::WatchRequest wire;
+        wire.set_pool(config_.meta_pool);
+        wire.set_shard_id(shard_id);
+        wire.set_route_key(req.route_key);
+        wire.set_prefix(req.prefix);
+        wire.set_from_revision(req.from_revision);
+        wire.set_limit(req.limit ? req.limit : 64U);
+        wire.set_wait_ms(req.wait_ms);
+        switch (req.domain) {
+            case WatchDomain::kNotifications:
+                wire.set_domain(::fstore::meta::v1::WatchRequest::NOTIFICATIONS);
+                break;
+            case WatchDomain::kLeases:
+                wire.set_domain(::fstore::meta::v1::WatchRequest::LEASES);
+                break;
+            default:
+                wire.set_domain(::fstore::meta::v1::WatchRequest::KV);
+                break;
+        }
+        const auto resp = cli.Watch(std::move(wire));
+        WatchResponse out;
+        out.revision = resp.revision();
+        out.next_revision = resp.next_revision();
+        out.more = resp.more();
+        for (const auto& batch : resp.batches()) {
+            for (const auto& ev : batch.events()) {
+                out.events.push_back(WatchEvent{
+                    .op = (ev.operation() == ::fstore::meta::v1::KVMutation::DELETE)
+                              ? KvMutation::Op::kDelete
+                              : KvMutation::Op::kPut,
+                    .key = ev.key(),
+                    .value = ev.value(),
+                    .revision = batch.revision(),
+                });
+            }
+        }
+        return out;
+    } catch (...) {
+        return TranslateException(std::current_exception());
+    }
+}
+
+Result<NotificationInfo> FStoreMetaAdapter::BeginNotify(const BeginNotifyRequest& req) {
+    try {
+        auto& cli = impl_->Client(config_);
+        const std::uint32_t shard_id = cli.ShardFor(req.route_key);
+        ::fstore::meta::v1::BeginNotifyRequest wire;
+        wire.set_pool(config_.meta_pool);
+        wire.set_shard_id(shard_id);
+        wire.set_request_id(req.request_id);
+        wire.set_topic(req.topic);
+        wire.set_payload(req.payload);
+        wire.set_timeout_ms(req.timeout_ms);
+        for (const auto& t : req.targets) {
+            auto* wt = wire.add_targets();
+            wt->set_lease_id(t.lease_id);
+            wt->set_generation(t.generation);
+        }
+        return FromWireNotification(cli.BeginNotify(std::move(wire)));
+    } catch (...) {
+        return TranslateException(std::current_exception());
+    }
+}
+
+Result<NotificationInfo> FStoreMetaAdapter::AckNotify(const AckNotifyRequest& req) {
+    try {
+        auto& cli = impl_->Client(config_);
+        const std::uint32_t shard_id = cli.ShardFor(req.route_key);
+        ::fstore::meta::v1::AckNotifyRequest wire;
+        wire.set_pool(config_.meta_pool);
+        wire.set_shard_id(shard_id);
+        wire.set_notify_id(req.notify_id);
+        auto* lg = wire.mutable_lease();
+        lg->set_pool(config_.meta_pool);
+        lg->set_shard_id(shard_id);
+        lg->set_lease_id(req.lease.lease_id);
+        lg->set_generation(req.lease.generation);
+        lg->set_session_id(req.lease.session_id);
+        wire.set_result(req.result);
+        return FromWireNotification(cli.AckNotify(std::move(wire)));
+    } catch (...) {
+        return TranslateException(std::current_exception());
+    }
+}
+
+Result<NotificationInfo> FStoreMetaAdapter::GetNotify(std::string_view route_key,
+                                                      std::string_view notify_id) {
+    try {
+        auto& cli = impl_->Client(config_);
+        const std::uint32_t shard_id = cli.ShardFor(route_key);
+        ::fstore::meta::v1::GetNotifyRequest wire;
+        wire.set_pool(config_.meta_pool);
+        wire.set_shard_id(shard_id);
+        wire.set_notify_id(std::string(notify_id));
+        return FromWireNotification(cli.GetNotify(std::move(wire)));
+    } catch (...) {
+        return TranslateException(std::current_exception());
+    }
+}
+
 struct FStoreChunkAdapter::Impl {
     static constexpr std::uint64_t kEcBlobSeqBit = (1ULL << 62);
     static constexpr std::string_view kEcChunkPrefix = "ec:";
@@ -1044,6 +1180,22 @@ Result<LeaseInfo> FStoreMetaAdapter::GrantLease(std::string_view,
 }
 
 Status FStoreMetaAdapter::RevokeLease(std::string_view, const LeaseGuard&) {
+    return NotLinkedStatus();
+}
+
+Result<WatchResponse> FStoreMetaAdapter::Watch(const WatchRequest&) {
+    return NotLinkedStatus();
+}
+
+Result<NotificationInfo> FStoreMetaAdapter::BeginNotify(const BeginNotifyRequest&) {
+    return NotLinkedStatus();
+}
+
+Result<NotificationInfo> FStoreMetaAdapter::AckNotify(const AckNotifyRequest&) {
+    return NotLinkedStatus();
+}
+
+Result<NotificationInfo> FStoreMetaAdapter::GetNotify(std::string_view, std::string_view) {
     return NotLinkedStatus();
 }
 

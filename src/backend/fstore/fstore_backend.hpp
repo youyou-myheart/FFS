@@ -49,6 +49,12 @@ public:
                                  std::string_view request_id) override;
     Status RevokeLease(std::string_view route_key, const LeaseGuard& guard) override;
 
+    Result<WatchResponse> Watch(const WatchRequest& req) override;
+    Result<NotificationInfo> BeginNotify(const BeginNotifyRequest& req) override;
+    Result<NotificationInfo> AckNotify(const AckNotifyRequest& req) override;
+    Result<NotificationInfo> GetNotify(std::string_view route_key,
+                                       std::string_view notify_id) override;
+
     // Returns the active FMeta shard ID owning route_key (useful for E2E failover scenarios).
     Result<std::uint32_t> ShardFor(std::string_view route_key);
 
