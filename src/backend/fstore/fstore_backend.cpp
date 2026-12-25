@@ -773,7 +773,10 @@ Result<std::uint64_t> FStoreChunkAdapter::Append(std::string_view chunk_id,
         auto route = impl_->Resolve(config_, chunk_id, false);
         butil::IOBuf payload;
         if (!data.empty()) {
-            payload.append(data.data(), data.size());
+            // Zero-copy view into aligned BufferHandle (safe: synchronous append completes
+            // before data leaves scope; avoids host memcpy on every Append RPC).
+            payload.append_user_data(
+                const_cast<std::byte*>(data.data()), data.size(), [](void*) {});
         }
         const auto res = route.client->append(chunk_id, offset, payload, wait_timeout_ms);
         return res.length;

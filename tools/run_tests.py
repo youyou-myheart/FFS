@@ -107,6 +107,7 @@ def build_and_run_direct(source: Path, build: Path, suite: str, skip_build: bool
         ("test_fuse_and_worker", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + worker_srcs + fuse_srcs + [source / "tests/integration/test_fuse_and_worker.cpp"]),
         ("test_cache_and_usrbio", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + usrbio_srcs + [source / "tests/integration/test_cache_and_usrbio.cpp"]),
         ("test_m3_scale_and_locks", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + worker_srcs + fuse_srcs + [source / "tests/integration/test_m3_scale_and_locks.cpp"]),
+        ("test_m4_m5_features", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + worker_srcs + fuse_srcs + [source / "tests/integration/test_m4_m5_features.cpp"]),
         ("test_posix_model_checker", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + worker_srcs + [source / "tests/integration/test_posix_model_checker.cpp"]),
         ("test_intercept_preload", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + usrbio_srcs + [source / "tests/integration/test_intercept_preload.cpp"]),
         ("ffs", "cli", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + usrbio_srcs + worker_srcs + fuse_srcs + [source / "src/cli/ffs_cli.cpp"]),

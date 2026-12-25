@@ -51,6 +51,8 @@ public:
     Result<InodeAttr> Lookup(Ino parent, std::string_view name);
     Result<InodeAttr> GetAttr(Ino ino);
     Result<InodeAttr> SetAttr(Ino ino, const meta::SetAttrRequest& req);
+    Status Access(Ino ino, std::uint32_t uid, std::uint32_t gid, int mask);
+    Status Fallocate(std::uint64_t fh, int mode, std::uint64_t offset, std::uint64_t length);
     Result<InodeAttr> Mkdir(Ino parent, std::string_view name, std::uint32_t mode);
     Result<std::pair<InodeAttr, std::uint64_t>> CreateAndOpen(Ino parent,
                                                               std::string_view name,
@@ -80,9 +82,9 @@ public:
     Status Fsync(std::uint64_t fh);
     Status Release(std::uint64_t fh);
 
-    // POSIX byte-range locks (fcntl) & whole-file flock.
+    // POSIX byte-range locks (fcntl F_GETLK/F_SETLK/F_SETLKW) & whole-file flock.
     Result<std::optional<PosixLock>> GetLock(Ino ino, const PosixLock& query);
-    Status SetLock(Ino ino, const PosixLock& lock, bool unlock = false);
+    Status SetLock(Ino ino, const PosixLock& lock, bool unlock = false, bool sleep = false);
     Status Flock(std::uint64_t fh, int op);
 
     std::size_t OpenHandleCount() const;

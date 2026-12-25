@@ -479,9 +479,9 @@ def main():
                     str(cache_path),
                 ]
                 if cold_ec_space:
-                    cmd.extend(["--cold-ec-space", cold_ec_space])
+                    cmd.extend(["--cold-ec-space", cold_ec_space, "--cold-ec-pool", cold_ec_pool])
                 if shm_path is not None:
-                    cmd.extend(["--usrbio-shm", str(shm_path)])
+                    cmd.extend(["--usrbio-shm", str(shm_path), "--meta-cache-ttl-ms", "500"])
                 cmd.append(str(mnt_path))
                 return subprocess.Popen(cmd, stdout=log_path.open("w"), stderr=subprocess.STDOUT)
 
@@ -531,6 +531,32 @@ def main():
                         raise SystemExit(f"Missing libffs_intercept.so: {iso}")
                     run_ld_preload_live_test(iso, mnt_a, shm_a)
                     print("PASS live-ld-preload-usrbio", flush=True)
+
+                # 5.5 Verify `ffs fsck` and `ffs stat` CLI ops commands against live cluster!
+                fsck_cmd = [
+                    str(ffs_cli),
+                    "fsck",
+                    "--master",
+                    master_addr,
+                    "--meta-pool",
+                    "ffs-meta",
+                    "--repair",
+                ]
+                if cold_ec_space:
+                    fsck_cmd.extend(["--cold-ec-space", cold_ec_space, "--cold-ec-pool", cold_ec_pool])
+                fsck_res = subprocess.run(fsck_cmd, capture_output=True, text=True, timeout=30)
+                assert fsck_res.returncode == 0 and "root_ok=true" in fsck_res.stdout, (
+                    f"ffs fsck failed: {fsck_res.stdout} {fsck_res.stderr}"
+                )
+                stat_res = subprocess.run(
+                    [str(ffs_cli), "stat", "--master", master_addr, "--meta-pool", "ffs-meta", "1"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                assert stat_res.returncode == 0 and "ino=1 " in stat_res.stdout, (
+                    f"ffs stat failed: {stat_res.stdout} {stat_res.stderr}"
+                )
 
                 # Cleanup FUSE test files.
                 for p in (

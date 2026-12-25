@@ -1,5 +1,6 @@
 #include "worker/maintenance_worker.hpp"
 
+#include "common/metrics.hpp"
 #include "data/extent_map.hpp"
 
 #include <algorithm>
@@ -290,6 +291,44 @@ Result<MaintenanceReport> MaintenanceWorker::RunOnce(const std::vector<Ino>& can
     auto drained = meta_.DrainPendingBlobGcs(chunks_);
     if (!drained) return drained.status();
     report.deleted_blobs = drained.value();
+    if (report.deleted_blobs > 0) {
+        metrics::MetricsRegistry::Global().gc_deleted_blobs.fetch_add(
+            report.deleted_blobs, std::memory_order_relaxed);
+    }
+    return report;
+}
+
+Result<FsckReport> MaintenanceWorker::Fsck(bool repair) {
+    FsckReport report;
+    auto root = meta_.GetAttr(kRootIno);
+    if (!root.ok() || root.value().type != FileType::kDirectory) {
+        report.root_ok = false;
+        report.warnings.push_back("root inode missing or not a directory");
+    } else {
+        report.root_ok = true;
+    }
+
+    auto blobs = meta_.ListPendingBlobGcs();
+    if (!blobs) return blobs.status();
+    report.pending_blob_gcs = blobs.value().size();
+    if (report.pending_blob_gcs > 0) {
+        report.warnings.push_back("pending_blob_gcs=" + std::to_string(report.pending_blob_gcs));
+    }
+
+    auto orphans = meta_.ListPendingOrphanGcs();
+    if (!orphans) return orphans.status();
+    report.pending_orphan_inos = orphans.value().size();
+    if (report.pending_orphan_inos > 0) {
+        report.warnings.push_back("pending_orphan_inos=" +
+                                  std::to_string(report.pending_orphan_inos));
+    }
+
+    if (repair) {
+        auto maint = RunOnce();
+        if (!maint) return maint.status();
+        report.repaired_intents = maint.value().recovered_intents;
+        report.repaired_blobs = maint.value().deleted_blobs;
+    }
     return report;
 }
 

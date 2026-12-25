@@ -1,6 +1,8 @@
 #include "fuse/ffs_fuse.hpp"
+#include "common/metrics.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
@@ -63,17 +65,48 @@ std::size_t FuseFrontend::OpenHandleCount() const {
 }
 
 Result<InodeAttr> FuseFrontend::Lookup(Ino parent, std::string_view name) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto& reg = metrics::MetricsRegistry::Global();
+    reg.meta_lookup_ops.fetch_add(1, std::memory_order_relaxed);
     auto d = meta_.Lookup(parent, name);
     if (!d) return d.status();
-    return meta_.GetAttr(d.value().child_ino);
+    auto res = meta_.GetAttr(d.value().child_ino);
+    const auto us = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+            .count());
+    reg.lookup_latency.ObserveUs(us);
+    return res;
 }
 
 Result<InodeAttr> FuseFrontend::GetAttr(Ino ino) {
+    metrics::MetricsRegistry::Global().meta_getattr_ops.fetch_add(1, std::memory_order_relaxed);
     return meta_.GetAttr(ino);
 }
 
 Result<InodeAttr> FuseFrontend::SetAttr(Ino ino, const meta::SetAttrRequest& req) {
     return meta_.SetAttr(ino, req);
+}
+
+Status FuseFrontend::Access(Ino ino, std::uint32_t uid, std::uint32_t gid, int mask) {
+    return meta_.CheckAccess(ino, uid, gid, mask);
+}
+
+Status FuseFrontend::Fallocate(std::uint64_t fh,
+                               int mode,
+                               std::uint64_t offset,
+                               std::uint64_t length) {
+    auto handle = FindHandle(fh);
+    if (!handle) {
+        return Status::Error(ErrorCode::kInvalidArgument, "invalid file handle");
+    }
+    {
+        std::lock_guard<std::mutex> io_lock(handle->io_mu);
+        if (!handle->writer) {
+            return Status::Error(ErrorCode::kPermissionDenied, "file handle not opened for writing");
+        }
+        if (auto st = handle->writer->Flush(); !st) return st;
+    }
+    return meta_.Fallocate(handle->ino, mode, offset, length);
 }
 
 Result<InodeAttr> FuseFrontend::Mkdir(Ino parent, std::string_view name, std::uint32_t mode) {
@@ -187,9 +220,25 @@ Result<std::size_t> FuseFrontend::Write(std::uint64_t fh,
     if (!handle->writer) {
         return Status::Error(ErrorCode::kPermissionDenied, "file handle not opened for writing");
     }
-    auto res = handle->writer->Write(offset, data);
-    if (res.ok() && maintenance_ != nullptr) {
-        maintenance_->WatchInode(handle->ino);
+    std::uint64_t write_offset = offset;
+    if ((handle->flags & O_APPEND) != 0) {
+        auto attr = meta_.GetAttr(handle->ino);
+        if (!attr) return attr.status();
+        write_offset = attr.value().size;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = handle->writer->Write(write_offset, data);
+    if (res.ok()) {
+        auto& reg = metrics::MetricsRegistry::Global();
+        reg.data_write_ops.fetch_add(1, std::memory_order_relaxed);
+        reg.data_write_bytes.fetch_add(res.value(), std::memory_order_relaxed);
+        reg.write_latency.ObserveUs(static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count()));
+        if (maintenance_ != nullptr) {
+            maintenance_->WatchInode(handle->ino);
+        }
     }
     return res;
 }
@@ -201,7 +250,18 @@ Result<std::string> FuseFrontend::Read(std::uint64_t fh,
     if (!handle) {
         return Status::Error(ErrorCode::kInvalidArgument, "invalid file handle");
     }
-    return data_.ReadString(handle->ino, offset, length);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = data_.ReadString(handle->ino, offset, length);
+    if (res.ok()) {
+        auto& reg = metrics::MetricsRegistry::Global();
+        reg.data_read_ops.fetch_add(1, std::memory_order_relaxed);
+        reg.data_read_bytes.fetch_add(res.value().size(), std::memory_order_relaxed);
+        reg.read_latency.ObserveUs(static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count()));
+    }
+    return res;
 }
 
 Status FuseFrontend::Flush(std::uint64_t fh) {
@@ -245,7 +305,10 @@ Result<std::optional<PosixLock>> FuseFrontend::GetLock(Ino ino, const PosixLock&
     return meta_.GetPosixLock(ino, query);
 }
 
-Status FuseFrontend::SetLock(Ino ino, const PosixLock& lock, bool unlock) {
+Status FuseFrontend::SetLock(Ino ino, const PosixLock& lock, bool unlock, bool sleep) {
+    if (sleep && !unlock) {
+        return meta_.SetPosixLockBlocking(ino, lock);
+    }
     return meta_.SetPosixLock(ino, lock, unlock);
 }
 
@@ -376,6 +439,21 @@ void LlInit(void* userdata, struct fuse_conn_info* conn) {
     }
     if (conn->capable & FUSE_CAP_ASYNC_READ) {
         conn->want |= FUSE_CAP_ASYNC_READ;
+    }
+#ifdef FUSE_CAP_PARALLEL_DIROPS
+    if (conn->capable & FUSE_CAP_PARALLEL_DIROPS) {
+        conn->want |= FUSE_CAP_PARALLEL_DIROPS;
+    }
+#endif
+    // HPC throughput tuning: widen kernel readahead and async background queue depth.
+    if (conn->max_readahead < 4U * 1024U * 1024U) {
+        conn->max_readahead = 4U * 1024U * 1024U;
+    }
+    if (conn->max_background < 64) {
+        conn->max_background = 64;
+    }
+    if (conn->congestion_threshold < 48) {
+        conn->congestion_threshold = 48;
     }
 }
 
@@ -687,15 +765,33 @@ void LlGetLk(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info* fi, struct f
 }
 
 void LlSetLk(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info* fi, struct flock* lock,
-             int /*sleep*/) {
+             int sleep) {
     const bool unlock = (lock->l_type == F_UNLCK);
     PosixLock lk = FromFlock(lock, fi->lock_owner);
-    auto st = Self(req)->SetLock(ino, lk, unlock);
+    auto st = Self(req)->SetLock(ino, lk, unlock, sleep != 0);
     fuse_reply_err(req, StatusToErrno(st));
 }
 
 void LlFlock(fuse_req_t req, fuse_ino_t /*ino*/, struct fuse_file_info* fi, int op) {
     fuse_reply_err(req, StatusToErrno(Self(req)->Flock(fi->fh, op)));
+}
+
+void LlAccess(fuse_req_t req, fuse_ino_t ino, int mask) {
+    const struct fuse_ctx* ctx = fuse_req_ctx(req);
+    const std::uint32_t uid = ctx ? static_cast<std::uint32_t>(ctx->uid) : 0U;
+    const std::uint32_t gid = ctx ? static_cast<std::uint32_t>(ctx->gid) : 0U;
+    fuse_reply_err(req, StatusToErrno(Self(req)->Access(ino, uid, gid, mask)));
+}
+
+void LlFallocate(fuse_req_t req, fuse_ino_t /*ino*/, int mode, off_t offset, off_t length,
+                 struct fuse_file_info* fi) {
+    if (offset < 0 || length < 0) {
+        fuse_reply_err(req, EINVAL);
+        return;
+    }
+    auto st = Self(req)->Fallocate(fi->fh, mode, static_cast<std::uint64_t>(offset),
+                                   static_cast<std::uint64_t>(length));
+    fuse_reply_err(req, StatusToErrno(st));
 }
 
 }  // namespace
@@ -745,6 +841,8 @@ Status FuseFrontend::RunMountLoop() {
     ops.getlk = LlGetLk;
     ops.setlk = LlSetLk;
     ops.flock = LlFlock;
+    ops.access = LlAccess;
+    ops.fallocate = LlFallocate;
 
     struct fuse_session* se = fuse_session_new(&args, &ops, sizeof(ops), this);
     if (!se) {

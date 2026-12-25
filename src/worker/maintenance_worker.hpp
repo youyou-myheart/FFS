@@ -33,6 +33,15 @@ struct MaintenanceReport {
     std::size_t deleted_blobs = 0;
 };
 
+struct FsckReport {
+    bool root_ok = false;
+    std::size_t pending_blob_gcs = 0;
+    std::size_t pending_orphan_inos = 0;
+    std::size_t repaired_intents = 0;
+    std::size_t repaired_blobs = 0;
+    std::vector<std::string> warnings;
+};
+
 // Stateless background maintenance worker for M1/M2:
 //   - Rolls forward / rolls back unfinished cross-directory Rename intents
 //   - Reclaims abandoned Segment Blob creation intents (crash safety)
@@ -64,6 +73,9 @@ public:
 
     // Runs one full maintenance cycle synchronously (great for tests & CLI fsck/gc).
     Result<MaintenanceReport> RunOnce(const std::vector<Ino>& candidate_inos = {});
+
+    // Inspects metadata & GC queues; when repair=true, rolls pending intents & drains GC blobs.
+    Result<FsckReport> Fsck(bool repair = false);
 
     // Starts / stops the background maintenance loop thread.
     void Start();

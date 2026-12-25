@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <thread>
 #include <unistd.h>
 #include <unordered_set>
 
@@ -814,7 +815,76 @@ Result<Ino> MetaEngine::AllocateIno() {
     return Status::Error(ErrorCode::kConflict, "contention allocating inode batch");
 }
 
+namespace {
+std::string MakeDentryCacheKey(Ino parent_ino, std::string_view name) {
+    std::string k;
+    k.reserve(17 + name.size());
+    k.append(EncodeBe64Hex(parent_ino));
+    k.push_back('/');
+    k.append(name);
+    return k;
+}
+}  // namespace
+
+void MetaEngine::ConfigureMetaCache(MetaCacheOptions opts) {
+    std::lock_guard<std::mutex> lock(meta_cache_mu_);
+    meta_cache_opts_ = opts;
+    if (!opts.enabled) {
+        inode_cache_.clear();
+        dentry_cache_.clear();
+    }
+}
+
+MetaCacheStats MetaEngine::GetMetaCacheStats() const {
+    return MetaCacheStats{
+        .attr_hits = meta_attr_hits_.load(std::memory_order_relaxed),
+        .attr_misses = meta_attr_misses_.load(std::memory_order_relaxed),
+        .dentry_hits = meta_dentry_hits_.load(std::memory_order_relaxed),
+        .dentry_misses = meta_dentry_misses_.load(std::memory_order_relaxed),
+        .invalidations = meta_invalidations_.load(std::memory_order_relaxed),
+    };
+}
+
+void MetaEngine::InvalidateInodeMetaCache(Ino ino) {
+    std::lock_guard<std::mutex> lock(meta_cache_mu_);
+    if (inode_cache_.erase(ino) > 0) {
+        meta_invalidations_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void MetaEngine::InvalidateDentryMetaCache(Ino parent_ino, std::string_view name) {
+    std::lock_guard<std::mutex> lock(meta_cache_mu_);
+    if (dentry_cache_.erase(MakeDentryCacheKey(parent_ino, name)) > 0) {
+        meta_invalidations_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void MetaEngine::InvalidateAllMetaCache() {
+    std::lock_guard<std::mutex> lock(meta_cache_mu_);
+    const auto dropped = inode_cache_.size() + dentry_cache_.size();
+    inode_cache_.clear();
+    dentry_cache_.clear();
+    if (dropped > 0) {
+        meta_invalidations_.fetch_add(dropped, std::memory_order_relaxed);
+    }
+}
+
 Result<InodeAttr> MetaEngine::GetAttr(Ino ino) {
+    const std::uint64_t now = NowNs();
+    {
+        std::lock_guard<std::mutex> lock(meta_cache_mu_);
+        if (meta_cache_opts_.enabled) {
+            if (auto it = inode_cache_.find(ino); it != inode_cache_.end()) {
+                if (now < it->second.expires_ns) {
+                    meta_attr_hits_.fetch_add(1, std::memory_order_relaxed);
+                    return it->second.attr;
+                }
+                inode_cache_.erase(it);
+            }
+            meta_attr_misses_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
     auto res = store_.Get(RouteKeys::InoGroup(ino), MetaKeys::InodeAttr());
     if (!res) return res.status();
     if (!res.value().value.has_value()) {
@@ -823,6 +893,18 @@ Result<InodeAttr> MetaEngine::GetAttr(Ino ino) {
     InodeAttr attr;
     if (!DecodeInodeAttr(*res.value().value, attr)) {
         return Status::Error(ErrorCode::kIoError, "corrupt inode attr");
+    }
+    {
+        std::lock_guard<std::mutex> lock(meta_cache_mu_);
+        if (meta_cache_opts_.enabled && meta_cache_opts_.ttl_ms > 0) {
+            if (inode_cache_.size() >= meta_cache_opts_.max_inodes && !inode_cache_.empty()) {
+                inode_cache_.erase(inode_cache_.begin());
+            }
+            inode_cache_[ino] = CachedAttrEntry{
+                .attr = attr,
+                .expires_ns = now + meta_cache_opts_.ttl_ms * 1000000ULL,
+            };
+        }
     }
     return attr;
 }
@@ -876,6 +958,35 @@ Result<Dentry> MetaEngine::Lookup(Ino parent_ino, std::string_view name) {
     if (!ValidName(name)) {
         return Status::Error(ErrorCode::kInvalidArgument, "invalid entry name");
     }
+    const std::uint64_t now = NowNs();
+    const std::string cache_key = MakeDentryCacheKey(parent_ino, name);
+    {
+        std::lock_guard<std::mutex> lock(meta_cache_mu_);
+        if (meta_cache_opts_.enabled) {
+            if (auto it = dentry_cache_.find(cache_key); it != dentry_cache_.end()) {
+                if (now < it->second.expires_ns) {
+                    meta_dentry_hits_.fetch_add(1, std::memory_order_relaxed);
+                    return it->second.dentry;
+                }
+                dentry_cache_.erase(it);
+            }
+            meta_dentry_misses_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    auto cache_dentry = [&](const Dentry& d) {
+        std::lock_guard<std::mutex> lock(meta_cache_mu_);
+        if (meta_cache_opts_.enabled && meta_cache_opts_.ttl_ms > 0) {
+            if (dentry_cache_.size() >= meta_cache_opts_.max_dentries && !dentry_cache_.empty()) {
+                dentry_cache_.erase(dentry_cache_.begin());
+            }
+            dentry_cache_[cache_key] = CachedDentryEntry{
+                .dentry = d,
+                .expires_ns = now + meta_cache_opts_.ttl_ms * 1000000ULL,
+            };
+        }
+    };
+
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool used_cache = false;
         {
@@ -894,6 +1005,7 @@ Result<Dentry> MetaEngine::Lookup(Ino parent_ino, std::string_view name) {
             if (!DecodeDentry(name, *res.value().value, d)) {
                 return Status::Error(ErrorCode::kIoError, "corrupt dentry");
             }
+            cache_dentry(d);
             return d;
         }
 
@@ -909,6 +1021,7 @@ Result<Dentry> MetaEngine::Lookup(Ino parent_ino, std::string_view name) {
                     if (!DecodeDentry(name, *old_res.value().value, d)) {
                         return Status::Error(ErrorCode::kIoError, "corrupt dentry");
                     }
+                    cache_dentry(d);
                     return d;
                 }
             }
@@ -1164,6 +1277,8 @@ Status MetaEngine::CreateInodeAndDentry(Ino parent_ino,
         (void)store_.ConditionalWrite(gc_del);
 
         if (out_attr != nullptr) *out_attr = attr;
+        InvalidateDentryMetaCache(parent_ino, name);
+        InvalidateInodeMetaCache(child_ino);
         return Status::Ok();
     }
     return Status::Error(ErrorCode::kConflict, "directory shard layout changed repeatedly during create");
@@ -1637,12 +1752,15 @@ Status MetaEngine::Unlink(Ino parent_ino, std::string_view name) {
                 (void)store_.ConditionalWrite(del_old);
             }
         }
+        InvalidateDentryMetaCache(parent_ino, name);
+        InvalidateInodeMetaCache(d.child_ino);
         return DecrementNlink(d.child_ino);
     }
     return Status::Error(ErrorCode::kConflict, "concurrent dentry mutation during unlink");
 }
 
 Status MetaEngine::Rmdir(Ino parent_ino, std::string_view name) {
+    InvalidateDentryMetaCache(parent_ino, name);
     auto entry = Lookup(parent_ino, name);
     if (!entry) return entry.status();
     if (entry.value().type != FileType::kDirectory) {
@@ -2159,6 +2277,8 @@ Status MetaEngine::Rename(Ino src_parent,
                           std::string_view src_name,
                           Ino dst_parent,
                           std::string_view dst_name) {
+    InvalidateDentryMetaCache(src_parent, src_name);
+    InvalidateDentryMetaCache(dst_parent, dst_name);
     if (!ValidName(src_name) || !ValidName(dst_name)) {
         return Status::Error(ErrorCode::kInvalidArgument, "invalid rename name");
     }
@@ -2192,6 +2312,7 @@ Status MetaEngine::Rename(Ino src_parent,
 }
 
 Status MetaEngine::PutInline(Ino ino, std::string_view data) {
+    InvalidateInodeMetaCache(ino);
     if (data.size() > kDefaultInlineMaxBytes) {
         return Status::Error(ErrorCode::kInvalidArgument, "inline data exceeds limit");
     }
@@ -2253,6 +2374,7 @@ Result<Gen> MetaEngine::CommitExtent(Ino ino, Extent extent, std::uint64_t new_f
 Result<Gen> MetaEngine::CommitExtentsBatch(Ino ino,
                                            std::vector<Extent> extents,
                                            std::uint64_t min_file_size) {
+    InvalidateInodeMetaCache(ino);
     if (extents.empty()) {
         return Status::Error(ErrorCode::kInvalidArgument, "extents batch cannot be empty");
     }
@@ -2393,6 +2515,7 @@ Status MetaEngine::AdvanceFileSize(Ino ino, std::uint64_t min_file_size) {
 }
 
 Result<Gen> MetaEngine::PromoteInlineToExtent(Ino ino, Extent extent, std::uint64_t new_file_size) {
+    InvalidateInodeMetaCache(ino);
     if (extent.length == 0) {
         return Status::Error(ErrorCode::kInvalidArgument, "promoted extent length must be > 0");
     }
@@ -2601,6 +2724,7 @@ Status MetaEngine::PunchHole(Ino ino, std::uint64_t offset, std::uint64_t length
 }
 
 Status MetaEngine::Truncate(Ino ino, std::uint64_t new_size) {
+    InvalidateInodeMetaCache(ino);
     const std::string route = RouteKeys::InoGroup(ino);
 
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -2997,6 +3121,7 @@ Result<std::size_t> MetaEngine::ReclaimUnreferencedSealedSegments(Ino ino) {
 }
 
 Result<InodeAttr> MetaEngine::SetAttr(Ino ino, const SetAttrRequest& req) {
+    InvalidateInodeMetaCache(ino);
     if ((req.mask & kSetAttrSize) != 0) {
         if (auto st = Truncate(ino, req.size); !st) return st;
     }
@@ -3688,6 +3813,7 @@ Result<CapAcquireResult> MetaEngine::AcquireCaps(Ino ino, const CapHolder& reque
 }
 
 Status MetaEngine::ReleaseCaps(Ino ino, std::string_view session_id, std::uint32_t release_mask) {
+    InvalidateInodeMetaCache(ino);
     if (session_id.empty()) return Status::Ok();
     const std::string route = RouteKeys::InoGroup(ino);
     const std::string key = MetaKeys::Caps();
@@ -3808,6 +3934,94 @@ Result<std::vector<Ino>> MetaEngine::ListPendingOrphanGcs() {
         }
     }
     return inos;
+}
+
+Status MetaEngine::CheckAccess(Ino ino, std::uint32_t uid, std::uint32_t gid, int access_mask) {
+    auto attr_res = GetAttr(ino);
+    if (!attr_res) return attr_res.status();
+    const InodeAttr& attr = attr_res.value();
+    if (access_mask == 0) return Status::Ok();  // F_OK: existence check only.
+
+    // Root (uid == 0) bypasses R/W checks; X requires directory or any execute bit set.
+    if (uid == 0) {
+        if ((access_mask & 1 /*X_OK*/) != 0 && attr.type != FileType::kDirectory &&
+            (attr.mode & 0111U) == 0) {
+            return Status::Error(ErrorCode::kPermissionDenied, "execute permission denied");
+        }
+        return Status::Ok();
+    }
+
+    std::uint32_t perm_bits = 0;
+    if (uid == attr.uid) {
+        perm_bits = (attr.mode >> 6) & 07U;
+    } else if (gid == attr.gid) {
+        perm_bits = (attr.mode >> 3) & 07U;
+    } else {
+        perm_bits = attr.mode & 07U;
+    }
+    const std::uint32_t need = static_cast<std::uint32_t>(access_mask & 07);
+    if ((perm_bits & need) != need) {
+        return Status::Error(ErrorCode::kPermissionDenied, "access permission denied");
+    }
+    return Status::Ok();
+}
+
+Status MetaEngine::Fallocate(Ino ino, int mode, std::uint64_t offset, std::uint64_t length) {
+    if (length == 0) return Status::Ok();
+    const int allowed = kFallocFlKeepSize | kFallocFlPunchHole | kFallocFlZeroRange;
+    if ((mode & ~allowed) != 0) {
+        return Status::Error(ErrorCode::kNotSupported, "unsupported fallocate mode flags");
+    }
+    auto attr_res = GetAttr(ino);
+    if (!attr_res) return attr_res.status();
+    if (attr_res.value().type != FileType::kRegular) {
+        return Status::Error(ErrorCode::kIsDirectory, "fallocate requires regular file");
+    }
+
+    const bool keep_size = (mode & kFallocFlKeepSize) != 0;
+    const bool punch_hole = (mode & kFallocFlPunchHole) != 0;
+    const bool zero_range = (mode & kFallocFlZeroRange) != 0;
+
+    if (punch_hole) {
+        if (!keep_size) {
+            return Status::Error(ErrorCode::kInvalidArgument,
+                                 "FALLOC_FL_PUNCH_HOLE requires FALLOC_FL_KEEP_SIZE");
+        }
+        return PunchHole(ino, offset, length);
+    }
+
+    if (zero_range) {
+        if (auto st = PunchHole(ino, offset, length); !st) return st;
+        if (!keep_size && offset + length > attr_res.value().size) {
+            return Truncate(ino, offset + length);
+        }
+        return Status::Ok();
+    }
+
+    // Default allocate (or FALLOC_FL_KEEP_SIZE pre-reserve).
+    if (!keep_size && offset + length > attr_res.value().size) {
+        return Truncate(ino, offset + length);
+    }
+    return Status::Ok();
+}
+
+Status MetaEngine::SetPosixLockBlocking(Ino ino,
+                                        const PosixLock& lock,
+                                        std::uint32_t timeout_ms) {
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    std::uint32_t backoff_ms = 1;
+    while (true) {
+        auto st = SetPosixLock(ino, lock, false);
+        if (st.ok() || st.code() != ErrorCode::kConflict) {
+            return st;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return Status::Error(ErrorCode::kTimeout, "timed out waiting for POSIX lock");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+        backoff_ms = std::min<std::uint32_t>(10U, backoff_ms * 2U);
+    }
 }
 
 }  // namespace ffsys::meta

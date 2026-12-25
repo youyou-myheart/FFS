@@ -64,6 +64,12 @@ target_link_libraries(test_m3_scale_and_locks PRIVATE ffs_fuse ffs_worker ffs_cl
 add_test(NAME test_m3_scale_and_locks COMMAND test_m3_scale_and_locks)
 set_tests_properties(test_m3_scale_and_locks PROPERTIES LABELS "integration")
 
+add_executable(test_m4_m5_features integration/test_m4_m5_features.cpp)
+target_include_directories(test_m4_m5_features PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_m4_m5_features PRIVATE ffs_fuse ffs_worker ffs_client ffs_cache ffs_meta ffs_backend ffs_data ffs_common Threads::Threads)
+add_test(NAME test_m4_m5_features COMMAND test_m4_m5_features)
+set_tests_properties(test_m4_m5_features PROPERTIES LABELS "integration")
+
 add_executable(test_posix_model_checker integration/test_posix_model_checker.cpp)
 target_include_directories(test_posix_model_checker PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(test_posix_model_checker PRIVATE ffs_worker ffs_client ffs_cache ffs_meta ffs_backend ffs_data ffs_common Threads::Threads)

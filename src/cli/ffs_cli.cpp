@@ -3,6 +3,7 @@
 #include "cache/block_cache.hpp"
 #include "client/file_data_engine.hpp"
 #include "common/buffer_pool.hpp"
+#include "common/metrics.hpp"
 #include "data/pfl_layout.hpp"
 #include "fuse/ffs_fuse.hpp"
 #include "meta/meta_engine.hpp"
@@ -23,8 +24,13 @@ void PrintUsage() {
         << " FUSE3=" << (ffsys::fuse::IsFuse3Linked() ? "ON" : "OFF") << "\n\n"
         << "Usage:\n"
         << "  ffs format --master <addr> --meta-pool <pool> [--hot-space <space>] <fs_name>\n"
-        << "  ffs mount  --master <addr> --meta-pool <pool> [--hot-space <space>] [--cold-ec-space <space>] [--cache-dir <dir>] [--usrbio-shm <path>] [--debug] <mountpoint>\n"
-        << "  ffs gc     --master <addr> --meta-pool <pool>\n"
+        << "  ffs mount  --master <addr> --meta-pool <pool> [--hot-space <space>] "
+           "[--cold-ec-space <space>] [--cold-ec-pool <pool>] [--cache-dir <dir>] "
+           "[--usrbio-shm <path>] [--meta-cache-ttl-ms <ms>] [--metrics-port <port>] [--debug] <mountpoint>\n"
+        << "  ffs gc     --master <addr> --meta-pool <pool> [--cold-ec-space <space>] [--cold-ec-pool <pool>]\n"
+        << "  ffs fsck   --master <addr> --meta-pool <pool> [--cold-ec-space <space>] [--cold-ec-pool <pool>] [--repair]\n"
+        << "  ffs stat   --master <addr> --meta-pool <pool> <ino>\n"
+        << "  ffs tier   --master <addr> --meta-pool <pool> --hot-space <space> --cold-ec-space <space> [--cold-ec-pool <pool>] <ino>\n"
         << "  ffs cache warmup --master <addr> --meta-pool <pool> --cache-dir <dir> <ino>\n"
         << "  ffs stripe show-default\n"
         << "  ffs selftest\n"
@@ -78,8 +84,13 @@ int RunSelfTest() {
         std::cerr << "lookup after rename failed\n";
         return 1;
     }
+    auto fsck = worker.Fsck(true);
+    if (!fsck || !fsck.value().root_ok) {
+        std::cerr << "fsck failed\n";
+        return 1;
+    }
     std::cout << "FFS selftest OK: ino=" << created.value().first.ino
-              << " bytes=" << payload.size() << "\n";
+              << " bytes=" << payload.size() << " fsck_root_ok=1\n";
     return 0;
 }
 
@@ -102,6 +113,9 @@ struct CliCommonArgs {
     std::string positional;
     std::string cache_dir;
     std::string usrbio_shm;
+    std::uint64_t meta_cache_ttl_ms = 0;
+    std::uint16_t metrics_port = 0;
+    bool repair = false;
     bool debug = false;
 };
 
@@ -116,10 +130,18 @@ bool ParseFStoreArgs(int argc, char** argv, int start_idx, CliCommonArgs& out) {
             out.cfg.hot_space = argv[++i];
         } else if (arg == "--cold-ec-space" && i + 1 < argc) {
             out.cfg.cold_ec_space = argv[++i];
+        } else if (arg == "--cold-ec-pool" && i + 1 < argc) {
+            out.cfg.cold_ec_pool = argv[++i];
         } else if (arg == "--cache-dir" && i + 1 < argc) {
             out.cache_dir = argv[++i];
         } else if (arg == "--usrbio-shm" && i + 1 < argc) {
             out.usrbio_shm = argv[++i];
+        } else if (arg == "--meta-cache-ttl-ms" && i + 1 < argc) {
+            out.meta_cache_ttl_ms = std::stoull(argv[++i]);
+        } else if (arg == "--metrics-port" && i + 1 < argc) {
+            out.metrics_port = static_cast<std::uint16_t>(std::stoul(argv[++i]));
+        } else if (arg == "--repair") {
+            out.repair = true;
         } else if (arg == "--debug") {
             out.debug = true;
         } else if (!arg.empty() && arg[0] != '-') {
@@ -165,6 +187,9 @@ int RunMount(int argc, char** argv) {
     ffsys::backend::FStoreChunkAdapter chunk_engine(args.cfg);
     ffsys::AlignedBufferPool pool(4096);
     ffsys::meta::MetaEngine meta(meta_store, "ffs-fuse-node");
+    if (args.meta_cache_ttl_ms > 0) {
+        meta.ConfigureMetaCache({.enabled = true, .ttl_ms = args.meta_cache_ttl_ms});
+    }
 
     ffsys::cache::BlockCacheOptions copts;
     copts.l2_cache_dir = args.cache_dir;
@@ -185,6 +210,15 @@ int RunMount(int argc, char** argv) {
         usrbio_srv->Start();
     }
 
+    std::unique_ptr<ffsys::metrics::PrometheusHttpServer> metrics_srv;
+    if (args.metrics_port > 0) {
+        metrics_srv = std::make_unique<ffsys::metrics::PrometheusHttpServer>(args.metrics_port);
+        if (!metrics_srv->Start()) {
+            std::cerr << "ffs mount warning: failed to bind metrics port " << args.metrics_port << "\n";
+            metrics_srv.reset();
+        }
+    }
+
     ffsys::fuse::FuseMountOptions mopts;
     mopts.mountpoint = args.positional;
     mopts.debug = args.debug;
@@ -194,8 +228,10 @@ int RunMount(int argc, char** argv) {
               << " meta_pool=" << args.cfg.meta_pool
               << (args.cache_dir.empty() ? "" : (" cache_dir=" + args.cache_dir))
               << (args.usrbio_shm.empty() ? "" : (" usrbio_shm=" + args.usrbio_shm))
+              << (metrics_srv ? (" metrics=http://127.0.0.1:" + std::to_string(metrics_srv->BoundPort()) + "/metrics") : "")
               << ")...\n";
     auto st = frontend.RunMountLoop();
+    if (metrics_srv) metrics_srv->Stop();
     if (usrbio_srv) usrbio_srv->Stop();
     if (!st) {
         std::cerr << "ffs mount failed: " << st.message() << "\n";
@@ -222,6 +258,93 @@ int RunGc(int argc, char** argv) {
     }
     std::cout << "FFS GC OK: intents_recovered=" << rep.value().recovered_intents
               << " blobs_deleted=" << rep.value().deleted_blobs << "\n";
+    return 0;
+}
+
+int RunFsck(int argc, char** argv) {
+    CliCommonArgs args;
+    if (!ParseFStoreArgs(argc, argv, 2, args)) return 2;
+
+    ffsys::backend::FStoreMetaAdapter meta_store(args.cfg);
+    ffsys::backend::FStoreChunkAdapter chunk_engine(args.cfg);
+    ffsys::AlignedBufferPool pool(4096);
+    ffsys::meta::MetaEngine meta(meta_store, "ffs-fsck");
+    ffsys::data::FileDataEngine data(meta, chunk_engine, pool);
+    ffsys::worker::MaintenanceWorker worker(meta, chunk_engine, data);
+
+    auto rep = worker.Fsck(args.repair);
+    if (!rep) {
+        std::cerr << "ffs fsck failed: " << rep.status().message() << "\n";
+        return 1;
+    }
+    const auto& r = rep.value();
+    std::cout << "FFS FSCK: root_ok=" << (r.root_ok ? "true" : "false")
+              << " pending_blob_gcs=" << r.pending_blob_gcs
+              << " pending_orphan_inos=" << r.pending_orphan_inos
+              << " repaired_intents=" << r.repaired_intents
+              << " repaired_blobs=" << r.repaired_blobs << "\n";
+    for (const auto& w : r.warnings) {
+        std::cout << "  warning: " << w << "\n";
+    }
+    return r.root_ok ? 0 : 1;
+}
+
+int RunStat(int argc, char** argv) {
+    CliCommonArgs args;
+    if (!ParseFStoreArgs(argc, argv, 2, args)) return 2;
+    if (args.positional.empty()) {
+        std::cerr << "Target <ino> is required for ffs stat.\n";
+        return 2;
+    }
+    const ffsys::Ino ino = std::stoull(args.positional);
+
+    ffsys::backend::FStoreMetaAdapter meta_store(args.cfg);
+    ffsys::meta::MetaEngine meta(meta_store, "ffs-stat");
+    auto attr = meta.GetAttr(ino);
+    if (!attr) {
+        std::cerr << "ffs stat failed: " << attr.status().message() << "\n";
+        return 1;
+    }
+    const auto& a = attr.value();
+    auto exts = meta.ListExtents(ino);
+    auto segs = meta.ListSegments(ino);
+    auto locks = meta.ListPosixLocks(ino);
+    auto caps = meta.GetCapsState(ino);
+    std::cout << "ino=" << a.ino << " size=" << a.size << " nlink=" << a.nlink
+              << " mode=0" << std::oct << (a.mode & 07777U) << std::dec
+              << " layout=" << (a.layout_type == ffsys::LayoutType::kInline ? "INLINE" : "EXTENT")
+              << " dir_shards=" << a.dir_shard_count
+              << " extents=" << (exts.ok() ? exts.value().size() : 0)
+              << " segments=" << (segs.ok() ? segs.value().size() : 0)
+              << " locks=" << (locks.ok() ? locks.value().size() : 0)
+              << " cap_holders=" << (caps.ok() ? caps.value().holders.size() : 0) << "\n";
+    return 0;
+}
+
+int RunTier(int argc, char** argv) {
+    CliCommonArgs args;
+    if (!ParseFStoreArgs(argc, argv, 2, args)) return 2;
+    if (args.positional.empty() || args.cfg.cold_ec_space.empty()) {
+        std::cerr << "--cold-ec-space and target <ino> are required for ffs tier.\n";
+        return 2;
+    }
+    const ffsys::Ino ino = std::stoull(args.positional);
+
+    ffsys::backend::FStoreMetaAdapter meta_store(args.cfg);
+    ffsys::backend::FStoreChunkAdapter chunk_engine(args.cfg);
+    ffsys::AlignedBufferPool pool(4096);
+    ffsys::meta::MetaEngine meta(meta_store, "ffs-tier");
+    ffsys::data::FileDataEngine data(meta, chunk_engine, pool);
+    ffsys::worker::MaintenanceWorker worker(meta, chunk_engine, data);
+
+    auto tiered = worker.TierFileToColdEc(ino);
+    if (!tiered) {
+        std::cerr << "ffs tier failed: " << tiered.status().message() << "\n";
+        return 1;
+    }
+    auto gc = worker.RunOnce();
+    std::cout << "FFS tier OK: ino=" << ino << " migrated=" << (tiered.value() ? "true" : "false")
+              << " drained_blobs=" << (gc.ok() ? gc.value().deleted_blobs : 0) << "\n";
     return 0;
 }
 
@@ -280,6 +403,15 @@ int main(int argc, char** argv) {
     }
     if (cmd == "gc") {
         return RunGc(argc, argv);
+    }
+    if (cmd == "fsck") {
+        return RunFsck(argc, argv);
+    }
+    if (cmd == "stat") {
+        return RunStat(argc, argv);
+    }
+    if (cmd == "tier") {
+        return RunTier(argc, argv);
     }
     if (cmd == "cache" && argc >= 3 && std::string_view(argv[2]) == "warmup") {
         return RunCacheWarmup(argc, argv);

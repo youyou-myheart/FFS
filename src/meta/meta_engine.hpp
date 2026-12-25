@@ -51,6 +51,26 @@ struct StatFsInfo {
     std::uint32_t max_name_len = 255;
 };
 
+struct MetaCacheOptions {
+    bool enabled = false;
+    std::uint64_t ttl_ms = 1000;
+    std::size_t max_inodes = 65536;
+    std::size_t max_dentries = 131072;
+};
+
+struct MetaCacheStats {
+    std::uint64_t attr_hits = 0;
+    std::uint64_t attr_misses = 0;
+    std::uint64_t dentry_hits = 0;
+    std::uint64_t dentry_misses = 0;
+    std::uint64_t invalidations = 0;
+};
+
+// Portable POSIX fallocate flag bits (matching Linux <linux/falloc.h>).
+inline constexpr int kFallocFlKeepSize = 0x01;
+inline constexpr int kFallocFlPunchHole = 0x02;
+inline constexpr int kFallocFlZeroRange = 0x10;
+
 // Core POSIX metadata state machine built strictly on single-route-key CAS
 // (avoiding cross-shard transactions on all hot paths).
 class MetaEngine {
@@ -117,15 +137,18 @@ public:
                                                    std::uint64_t length);
     Status Truncate(Ino ino, std::uint64_t new_size);
     Status PunchHole(Ino ino, std::uint64_t offset, std::uint64_t length);
+    Status Fallocate(Ino ino, int mode, std::uint64_t offset, std::uint64_t length);
+    Status CheckAccess(Ino ino, std::uint32_t uid, std::uint32_t gid, int access_mask);
 
     // Online dynamic directory hash sharding (e.g. 1 -> 8 -> 64 -> 256 buckets).
     // Safe & resumable: transitions dir to SPLITTING (dual-lookup), migrates entries
     // in batches without cross-shard transactions, then flips to STABLE(target_shards).
     Status SplitDirectory(Ino dir_ino, std::uint32_t target_shards);
 
-    // Linearizable single-group POSIX byte-range locks (fcntl F_GETLK/F_SETLK & flock).
+    // Linearizable single-group POSIX byte-range locks (fcntl F_GETLK/F_SETLK/F_SETLKW & flock).
     Result<std::optional<PosixLock>> GetPosixLock(Ino ino, const PosixLock& query);
     Status SetPosixLock(Ino ino, const PosixLock& lock, bool unlock = false);
+    Status SetPosixLockBlocking(Ino ino, const PosixLock& lock, std::uint32_t timeout_ms = 10000);
     Status ReleaseOwnerLocks(Ino ino, std::string_view owner_id);
     Result<std::vector<PosixLock>> ListPosixLocks(Ino ino);
 
@@ -133,6 +156,13 @@ public:
     Result<CapAcquireResult> AcquireCaps(Ino ino, const CapHolder& requester);
     Status ReleaseCaps(Ino ino, std::string_view session_id, std::uint32_t release_mask = 0xFFFFFFFFU);
     Result<CapsState> GetCapsState(Ino ino);
+
+    // Caps-driven client-side metadata cache (sub-microsecond GetAttr & Lookup).
+    void ConfigureMetaCache(MetaCacheOptions opts);
+    MetaCacheStats GetMetaCacheStats() const;
+    void InvalidateInodeMetaCache(Ino ino);
+    void InvalidateDentryMetaCache(Ino parent_ino, std::string_view name);
+    void InvalidateAllMetaCache();
 
     // Directory shard metadata cache metrics (1-RTT Lookup optimization).
     std::uint64_t DirCacheHits() const noexcept { return dir_cache_hits_.load(std::memory_order_relaxed); }
@@ -240,6 +270,25 @@ private:
     std::unordered_map<Ino, std::uint32_t> dir_shard_cache_;
     std::atomic<std::uint64_t> dir_cache_hits_{0};
     std::atomic<std::uint64_t> dir_cache_misses_{0};
+
+    // Caps-driven client-side metadata cache (bounded TTL + instant local-mutation invalidation).
+    struct CachedAttrEntry {
+        InodeAttr attr;
+        std::uint64_t expires_ns = 0;
+    };
+    struct CachedDentryEntry {
+        Dentry dentry;
+        std::uint64_t expires_ns = 0;
+    };
+    mutable std::mutex meta_cache_mu_;
+    MetaCacheOptions meta_cache_opts_;
+    std::unordered_map<Ino, CachedAttrEntry> inode_cache_;
+    std::unordered_map<std::string, CachedDentryEntry> dentry_cache_;
+    std::atomic<std::uint64_t> meta_attr_hits_{0};
+    std::atomic<std::uint64_t> meta_attr_misses_{0};
+    std::atomic<std::uint64_t> meta_dentry_hits_{0};
+    std::atomic<std::uint64_t> meta_dentry_misses_{0};
+    std::atomic<std::uint64_t> meta_invalidations_{0};
 };
 
 }  // namespace ffsys::meta
