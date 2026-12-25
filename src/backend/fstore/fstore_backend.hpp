@@ -13,6 +13,7 @@ struct FStoreConfig {
     std::string hot_space;
     std::string pack_space;
     std::string cold_ec_space;
+    std::string cold_ec_pool;             // FMeta pool bound to cold_ec_space (split deployment)
     std::string meta_dir;                 // Optional dedicated WAL/metaspace device for MetaspaceQoS
     int connect_timeout_ms = 1000;
     int rpc_timeout_ms = 5000;
@@ -97,6 +98,14 @@ public:
                                       std::size_t length,
                                       IBufferPool& pool) override;
     Status DeleteBlob(std::uint64_t blob_seq_id) override;
+
+    // Idempotently provisions FStore's native EC Space (SpaceSpec.ec) on FMaster when
+    // config_.cold_ec_space is configured. Requires >= (data_shards + parity_shards) FServers.
+    Status EnsureColdEcSpace(std::uint32_t data_shards = 4,
+                             std::uint32_t parity_shards = 2,
+                             std::uint64_t chunk_size = 4ULL * 1024ULL * 1024ULL,
+                             std::uint64_t stripe_bytes = 4ULL * 1024ULL * 1024ULL,
+                             std::uint32_t initial_pgs = 16);
 
     // True concurrent async data-plane overrides (fan out across FServer replicas via AsyncExecutor).
     AsyncTask<Status> CreateChunkAsync(AllocatedChunk chunk) override;

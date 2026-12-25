@@ -340,7 +340,11 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
         if (!old_bytes.empty()) {
             if (end_off <= kLogicalChunkSize) {
                 std::vector<std::byte> merged(static_cast<std::size_t>(new_size), std::byte{0});
-                std::memcpy(merged.data(), old_bytes.data(), old_bytes.size());
+                const std::size_t copy_old =
+                    std::min<std::size_t>(old_bytes.size(), static_cast<std::size_t>(attr.size));
+                if (copy_old > 0) {
+                    std::memcpy(merged.data(), old_bytes.data(), std::min(copy_old, merged.size()));
+                }
                 std::memcpy(merged.data() + offset, data.data(), data.size());
                 auto ext_res = WriteSlotPayload(0, merged);
                 if (!ext_res) return ext_res.status();

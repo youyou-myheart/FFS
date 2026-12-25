@@ -8,15 +8,19 @@
 #include "usrbio/usrbio_ring.hpp"
 #include "worker/maintenance_worker.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -202,7 +206,8 @@ int RunPosixAcceptance(ffsys::backend::FStoreMetaAdapter& meta_store,
     Require(meta.ReleaseCaps(hpc_file.value().ino, "gpu-0").ok(), "release Fw cap");
 
     auto tiered = worker.TierFileToColdEc(hpc_file.value().ino);
-    Require(tiered.ok() && tiered.value(), "tier file to Cold EC segment on real FStore");
+    Require(tiered.ok() && tiered.value(),
+            "tier file to Cold EC segment on real FStore: " + tiered.status().message());
     Require(worker.RunOnce().ok(), "drain old hot segment blob after tiering");
     Require(data.ReadString(hpc_file.value().ino, cross_off, cross_payload.size()).value() ==
                 cross_payload,
@@ -314,6 +319,174 @@ int RunRecoverAfterRejoin(ffsys::backend::FStoreMetaAdapter& meta_store,
     return 0;
 }
 
+int RunEcProvision(ffsys::backend::FStoreChunkAdapter& chunk_engine) {
+    auto st = chunk_engine.EnsureColdEcSpace(4, 2, 4ULL << 20, 4ULL << 20, 16);
+    Require(st.ok(), "EnsureColdEcSpace(RS 4+2): " + st.message());
+    std::cout << "PASS stage ec-provision (RS 4+2 native FMaster EC Space ready)\n";
+    return 0;
+}
+
+int RunEcWriteAndTier(ffsys::backend::FStoreMetaAdapter& meta_store,
+                      ffsys::backend::FStoreChunkAdapter& chunk_engine) {
+    ffsys::AlignedBufferPool pool(4096);
+    ffsys::meta::MetaEngine meta(meta_store, "e2e-ec-write");
+    ffsys::data::FileDataEngine data(meta, chunk_engine, pool);
+    ffsys::worker::MaintenanceWorker worker(meta, chunk_engine, data);
+
+    auto dir = meta.Mkdir(ffsys::kRootIno, "cold-archive", 0755);
+    Require(dir.ok(), "mkdir cold-archive");
+    auto file = meta.Create(dir.value().ino, "dataset-ec.bin", 0644);
+    Require(file.ok(), "create dataset-ec.bin");
+
+    // Write 512 KiB hot replica file, then tier it into native FStore RS 4+2 EC Space!
+    const std::string payload = Pattern('E', 512 * 1024);
+    {
+        auto ws = data.OpenWriteSession(file.value().ino, "ec-writer");
+        Require(ws->WriteString(0, payload).ok(), "write hot payload before EC tiering");
+        Require(ws->Close().ok(), "close hot writer");
+    }
+
+    auto tiered = worker.TierFileToColdEc(file.value().ino);
+    Require(tiered.ok() && tiered.value(), "TierFileToColdEc succeeded");
+    auto exts = meta.ListExtents(file.value().ino);
+    Require(exts.ok() && !exts.value().empty(), "EC extents present");
+    for (const auto& e : exts.value()) {
+        Require(e.chunk_id.starts_with("ec:"), "extent chunk_id must route to native EC tier: " + e.chunk_id);
+    }
+    Require(worker.RunOnce().ok(), "drain obsolete hot replica blob after EC tiering");
+    auto rb = data.ReadString(file.value().ino, 0, payload.size());
+    Require(rb.ok() && rb.value() == payload, "healthy RS 4+2 EC readback exact");
+
+    std::cout << "PASS stage ec-write-and-tier (ino=" << file.value().ino
+              << " extents=" << exts.value().size() << " chunk_id=" << exts.value()[0].chunk_id << ")\n";
+    return 0;
+}
+
+int RunEcDegradedRead(ffsys::backend::FStoreMetaAdapter& meta_store,
+                      ffsys::backend::FStoreChunkAdapter& chunk_engine) {
+    ffsys::AlignedBufferPool pool(4096);
+    ffsys::meta::MetaEngine meta(meta_store, "e2e-ec-degraded");
+    ffsys::data::FileDataEngine data(meta, chunk_engine, pool);
+
+    auto dir = meta.Lookup(ffsys::kRootIno, "cold-archive");
+    Require(dir.ok(), "lookup cold-archive under 2-FServer loss");
+    auto file = meta.Lookup(dir.value().child_ino, "dataset-ec.bin");
+    Require(file.ok(), "lookup dataset-ec.bin under 2-FServer loss");
+
+    const std::string expected = Pattern('E', 512 * 1024);
+    // Read full file + unaligned sub-slice under 2 simultaneous FServer kills -> RS 4+2 reconstruction!
+    auto full = data.ReadString(file.value().child_ino, 0, expected.size());
+    Require(full.ok() && full.value() == expected,
+            "RS 4+2 full reconstruction exact with 2 FServers killed");
+    auto sub = data.ReadString(file.value().child_ino, 77777, 131072);
+    Require(sub.ok() && sub.value() == expected.substr(77777, 131072),
+            "RS 4+2 sub-range reconstruction exact with 2 FServers killed");
+
+    std::cout << "PASS stage ec-degraded-read (RS 4+2 survived 2 simultaneous FServer kills)\n";
+    return 0;
+}
+
+int RunHpcAcceptance(ffsys::backend::FStoreMetaAdapter& meta_store,
+                     ffsys::backend::FStoreChunkAdapter& chunk_engine) {
+    ffsys::AlignedBufferPool pool(4096);
+    ffsys::meta::MetaEngine setup(meta_store, "e2e-hpc-setup");
+    ffsys::data::FileDataEngine setup_data(setup, chunk_engine, pool);
+
+    // 1. Multi-rank (4 threads) concurrent checkpoint writes + shared N-to-1 detached slot commit.
+    auto ckpt_dir = setup.Mkdir(ffsys::kRootIno, "hpc-ckpt", 0755);
+    Require(ckpt_dir.ok(), "mkdir hpc-ckpt");
+    Require(setup.SplitDirectory(ckpt_dir.value().ino, 8).ok(), "pre-split hpc-ckpt to 8 buckets");
+
+    auto shared = setup.Create(ckpt_dir.value().ino, "shared-weights.pt", 0644);
+    Require(shared.ok(), "create shared-weights.pt");
+    constexpr std::size_t kRankBytes = 128 * 1024;
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> ranks;
+    for (int r = 0; r < 4; ++r) {
+        ranks.emplace_back([&, r]() {
+            ffsys::meta::MetaEngine m(meta_store, "e2e-rank-" + std::to_string(r));
+            ffsys::data::FileDataEngine d(m, chunk_engine, pool);
+            const std::string body = Pattern(static_cast<char>('A' + r), kRankBytes);
+
+            // Private per-rank checkpoint file inside 8-bucket sharded directory.
+            auto priv = m.Create(ckpt_dir.value().ino, "rank-" + std::to_string(r) + ".ckpt", 0644);
+            if (!priv.ok()) {
+                failed.store(true);
+                return;
+            }
+            {
+                auto ws = d.OpenWriteSession(priv.value().ino, "priv-r" + std::to_string(r));
+                if (!ws->WriteString(0, body).ok() || !ws->Close().ok()) {
+                    failed.store(true);
+                    return;
+                }
+            }
+            // Detached N-to-1 write to disjoint 64 MiB slot on shared-weights.pt.
+            {
+                auto ws = d.OpenWriteSession(shared.value().ino, "shared-r" + std::to_string(r));
+                const std::uint64_t slot_off =
+                    static_cast<std::uint64_t>(r) * ffsys::kLogicalChunkSize;
+                if (!ws->WriteString(slot_off, body, static_cast<ffsys::Gen>(r + 1)).ok() ||
+                    !ws->Close().ok()) {
+                    failed.store(true);
+                    return;
+                }
+            }
+        });
+    }
+    for (auto& t : ranks) t.join();
+    Require(!failed.load(), "4-rank concurrent checkpoint writes succeeded");
+    Require(setup.AdvanceFileSize(shared.value().ino, 3 * ffsys::kLogicalChunkSize + kRankBytes).ok(),
+            "barrier AdvanceFileSize for N-to-1 shared file");
+
+    for (int r = 0; r < 4; ++r) {
+        const std::string exp = Pattern(static_cast<char>('A' + r), kRankBytes);
+        auto priv = setup.Lookup(ckpt_dir.value().ino, "rank-" + std::to_string(r) + ".ckpt");
+        Require(priv.ok(), "lookup rank checkpoint");
+        Require(setup_data.ReadString(priv.value().child_ino, 0, kRankBytes).value() == exp,
+                "rank private checkpoint exact");
+        const std::uint64_t slot_off = static_cast<std::uint64_t>(r) * ffsys::kLogicalChunkSize;
+        Require(setup_data.ReadString(shared.value().ino, slot_off, kRankBytes).value() == exp,
+                "N-to-1 shared slot exact");
+    }
+
+    // 2. Real-FStore fsx-style deterministic random write/read/truncate/punch-hole stress (120 ops).
+    auto fsx_file = setup.Create(ckpt_dir.value().ino, "fsx.dat", 0644);
+    Require(fsx_file.ok(), "create fsx.dat");
+    std::string ref;
+    std::mt19937_64 rng(20261225ULL);
+    for (int op = 0; op < 120; ++op) {
+        const int kind = static_cast<int>(rng() % 100);
+        if (kind < 55) {
+            const std::uint64_t off = rng() % (64 * 1024);
+            const std::size_t len = 128 + static_cast<std::size_t>(rng() % 12288);
+            const std::string chunk = Pattern(static_cast<char>('a' + (op % 26)), len);
+            Require(setup_data.WriteString(fsx_file.value().ino, off, chunk).ok(), "fsx write");
+            if (off + len > ref.size()) ref.resize(off + len, '\0');
+            std::memcpy(ref.data() + off, chunk.data(), len);
+        } else if (kind < 75) {
+            const std::uint64_t next = rng() % (64 * 1024);
+            Require(setup.Truncate(fsx_file.value().ino, next).ok(), "fsx truncate");
+            ref.resize(next, '\0');
+        } else if (kind < 90 && ref.size() > 512) {
+            const std::uint64_t off = rng() % (ref.size() - 256);
+            const std::uint64_t len = 1 + (rng() % std::min<std::uint64_t>(4096, ref.size() - off));
+            Require(setup.PunchHole(fsx_file.value().ino, off, len).ok(), "fsx punch-hole");
+            std::memset(ref.data() + off, 0, static_cast<std::size_t>(len));
+        } else if (!ref.empty()) {
+            const auto got = setup_data.ReadString(fsx_file.value().ino, 0, ref.size());
+            Require(got.ok() && got.value() == ref, "fsx mid-run full readback mismatch");
+        }
+    }
+    if (!ref.empty()) {
+        const auto got = setup_data.ReadString(fsx_file.value().ino, 0, ref.size());
+        Require(got.ok() && got.value() == ref, "fsx final readback mismatch");
+    }
+
+    std::cout << "PASS stage hpc-acceptance (4-rank N-to-1 checkpoint + 120-op real-FStore fsx)\n";
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -336,6 +509,12 @@ int main(int argc, char** argv) {
     cfg.master_endpoint = EnvOrDie("FFS_TEST_MASTER");
     cfg.meta_pool = EnvOrDie("FFS_META_POOL");
     cfg.hot_space = EnvOrDie("FFS_HOT_SPACE");
+    if (const char* ec_space = std::getenv("FFS_COLD_EC_SPACE"); ec_space && *ec_space) {
+        cfg.cold_ec_space = ec_space;
+    }
+    if (const char* ec_pool = std::getenv("FFS_COLD_EC_POOL"); ec_pool && *ec_pool) {
+        cfg.cold_ec_pool = ec_pool;
+    }
     const std::string artifacts = EnvOrDie("FFS_ARTIFACTS");
 
     ffsys::backend::FStoreMetaAdapter meta_store(cfg);
@@ -352,6 +531,18 @@ int main(int argc, char** argv) {
     }
     if (stage == "recover-after-rejoin") {
         return RunRecoverAfterRejoin(meta_store, chunk_engine);
+    }
+    if (stage == "ec-provision") {
+        return RunEcProvision(chunk_engine);
+    }
+    if (stage == "ec-write-and-tier") {
+        return RunEcWriteAndTier(meta_store, chunk_engine);
+    }
+    if (stage == "ec-degraded-read") {
+        return RunEcDegradedRead(meta_store, chunk_engine);
+    }
+    if (stage == "hpc-acceptance") {
+        return RunHpcAcceptance(meta_store, chunk_engine);
     }
     std::cerr << "Unknown --stage: " << stage << "\n";
     return 2;

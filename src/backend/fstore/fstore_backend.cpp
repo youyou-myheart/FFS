@@ -1,14 +1,20 @@
 #include "backend/fstore/fstore_backend.hpp"
+#include "common/encoding.hpp"
 
 #ifdef FFS_ENABLE_FSTORE
 #include "sdk/chunk_client.hpp"
+#include "sdk/ec_blob_tier.hpp"
 #include "sdk/fmaster_client.hpp"
 #include "sdk/fmeta_distributed_client.hpp"
 #include "sdk/replica_client_pool.hpp"
+#include "sdk/space_client.hpp"
 
+#include <atomic>
 #include <butil/iobuf.h>
+#include <chrono>
 #include <cstring>
 #include <mutex>
+#include <unistd.h>
 #include <unordered_map>
 #endif
 
@@ -314,6 +320,9 @@ Status FStoreMetaAdapter::RevokeLease(std::string_view route_key, const LeaseGua
 }
 
 struct FStoreChunkAdapter::Impl {
+    static constexpr std::uint64_t kEcBlobSeqBit = (1ULL << 62);
+    static constexpr std::string_view kEcChunkPrefix = "ec:";
+
     struct CachedChunkRoute {
         std::vector<std::string> endpoints;
         std::uint64_t pg_epoch = 0;
@@ -321,10 +330,42 @@ struct FStoreChunkAdapter::Impl {
         std::shared_ptr<::chunkstore::ReplicatedChunkClient> client;
     };
 
+    struct EcStagedChunk {
+        std::uint64_t blob_seq_id = 0;
+        std::string bytes;
+    };
+
     std::unique_ptr<::chunkstore::meta::DistributedClient> meta_client;
+    std::unique_ptr<::chunkstore::meta::DistributedClient> ec_meta_client;
+    std::unique_ptr<::chunkstore::tier::EcBlobTier> ec_tier;
     std::mutex mu;
     std::unordered_map<std::string, CachedChunkRoute> chunk_routes;
     std::unordered_map<std::string, std::shared_ptr<::chunkstore::ReplicatedChunkClient>> replica_pool;
+    std::unordered_map<std::string, EcStagedChunk> ec_staging;
+    std::unordered_map<std::uint64_t, std::uint32_t> ec_blob_next_idx;
+    std::unordered_map<std::string, ::chunkstore::tier::EcBlobManifest> ec_manifests;
+    std::atomic<std::uint64_t> kv_req_seq{1};
+
+    static bool IsEcChunkId(std::string_view chunk_id) noexcept {
+        return chunk_id.starts_with(kEcChunkPrefix);
+    }
+    static bool IsEcBlobSeq(std::uint64_t blob_seq_id) noexcept {
+        return (blob_seq_id & kEcBlobSeqBit) != 0;
+    }
+    static bool HasColdEc(const FStoreConfig& cfg) noexcept {
+        return cfg.enable_native_ec_tier && !cfg.cold_ec_space.empty();
+    }
+    static std::string EcPoolName(const FStoreConfig& cfg) {
+        return cfg.cold_ec_pool.empty() ? cfg.cold_ec_space : cfg.cold_ec_pool;
+    }
+
+    std::string NextKvReqId(std::string_view tag) {
+        const auto now_ns = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        return "ffs-ec-" + std::string(tag) + "-" + std::to_string(::getpid()) + "-" +
+               std::to_string(now_ns) + "-" +
+               std::to_string(kv_req_seq.fetch_add(1, std::memory_order_relaxed));
+    }
 
     ::chunkstore::meta::DistributedClient& Meta(const FStoreConfig& cfg) {
         std::lock_guard<std::mutex> lock(mu);
@@ -333,6 +374,89 @@ struct FStoreChunkAdapter::Impl {
                 cfg.master_endpoint, cfg.meta_pool, cfg.connect_timeout_ms, cfg.rpc_timeout_ms);
         }
         return *meta_client;
+    }
+
+    ::chunkstore::meta::DistributedClient& EcMeta(const FStoreConfig& cfg) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!ec_meta_client) {
+            ec_meta_client = std::make_unique<::chunkstore::meta::DistributedClient>(
+                cfg.master_endpoint, EcPoolName(cfg), cfg.connect_timeout_ms, cfg.rpc_timeout_ms);
+        }
+        return *ec_meta_client;
+    }
+
+    ::chunkstore::tier::EcBlobTier& EcTier(const FStoreConfig& cfg) {
+        std::lock_guard<std::mutex> lock(mu);
+        if (!ec_tier) {
+            ::chunkstore::ClientOptions opts;
+            opts.connect_timeout_ms = cfg.connect_timeout_ms;
+            opts.timeout_ms = cfg.rpc_timeout_ms;
+            ec_tier = std::make_unique<::chunkstore::tier::EcBlobTier>(opts);
+        }
+        return *ec_tier;
+    }
+
+    void PutKv(const FStoreConfig& cfg,
+               const std::string& route_key,
+               const std::string& key,
+               const std::string& value,
+               std::string_view tag) {
+        ::fstore::meta::v1::KVWriteRequest wire;
+        wire.set_pool(cfg.meta_pool);
+        wire.set_route_key(route_key);
+        wire.set_request_id(NextKvReqId(tag));
+        auto* m = wire.add_mutations();
+        m->set_operation(::fstore::meta::v1::KVMutation::PUT);
+        m->set_key(key);
+        m->set_value(value);
+        (void)Meta(cfg).WriteKV(std::move(wire));
+    }
+
+    void DeleteKv(const FStoreConfig& cfg,
+                  const std::string& route_key,
+                  const std::string& key,
+                  std::string_view tag) {
+        ::fstore::meta::v1::KVWriteRequest wire;
+        wire.set_pool(cfg.meta_pool);
+        wire.set_route_key(route_key);
+        wire.set_request_id(NextKvReqId(tag));
+        auto* m = wire.add_mutations();
+        m->set_operation(::fstore::meta::v1::KVMutation::DELETE);
+        m->set_key(key);
+        (void)Meta(cfg).WriteKV(std::move(wire));
+    }
+
+    std::optional<std::string> GetKv(const FStoreConfig& cfg,
+                                     const std::string& route_key,
+                                     const std::string& key) {
+        ::fstore::meta::v1::KVGetRequest req;
+        req.set_pool(cfg.meta_pool);
+        req.set_route_key(route_key);
+        req.set_key(key);
+        req.set_allow_stale(false);
+        const auto resp = Meta(cfg).GetKV(std::move(req));
+        if (!resp.found()) return std::nullopt;
+        return resp.value();
+    }
+
+    ::chunkstore::tier::EcBlobManifest LoadEcManifest(const FStoreConfig& cfg,
+                                                      std::string_view chunk_id) {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            if (auto it = ec_manifests.find(std::string(chunk_id)); it != ec_manifests.end()) {
+                return it->second;
+            }
+        }
+        const std::string rk = "ffs_ec_m:" + std::string(chunk_id);
+        auto raw = GetKv(cfg, rk, "manifest");
+        if (!raw.has_value()) {
+            throw ::chunkstore::master::RemoteError(
+                ::fstore::master::v1::NOT_FOUND, "EC manifest not found for " + std::string(chunk_id));
+        }
+        auto parsed = ::chunkstore::tier::EcBlobTier::parse_manifest(*raw);
+        std::lock_guard<std::mutex> lock(mu);
+        ec_manifests[std::string(chunk_id)] = parsed;
+        return parsed;
     }
 
     std::shared_ptr<::chunkstore::ReplicatedChunkClient> ReplicaClientFor(
@@ -436,10 +560,78 @@ std::uint64_t FStoreChunkAdapter::Capabilities() const noexcept {
     return caps;
 }
 
-Result<CreatedBlob> FStoreChunkAdapter::CreateBlob(SpaceTier /*tier*/,
+Status FStoreChunkAdapter::EnsureColdEcSpace(std::uint32_t data_shards,
+                                             std::uint32_t parity_shards,
+                                             std::uint64_t chunk_size,
+                                             std::uint64_t stripe_bytes,
+                                             std::uint32_t initial_pgs) {
+    if (!Impl::HasColdEc(config_)) {
+        return Status::Error(ErrorCode::kInvalidArgument, "cold_ec_space is not configured");
+    }
+    try {
+        ::chunkstore::master::Client master(
+            config_.master_endpoint, config_.connect_timeout_ms, config_.rpc_timeout_ms);
+        ::fstore::master::v1::CreateSpaceRequest req;
+        req.set_name(config_.cold_ec_space);
+        req.set_initial_pg_count(initial_pgs);
+        auto* spec = req.mutable_spec();
+        spec->set_chunk_size(chunk_size);
+        spec->mutable_placement_policy()->set_mode(
+            ::fstore::master::v1::PlacementPolicy::SINGLE_DATACENTER);
+        auto* ec = spec->mutable_ec();
+        ec->set_data_shards(data_shards);
+        ec->set_parity_shards(parity_shards);
+        ec->set_stripe_bytes(stripe_bytes);
+        (void)master.create_space(req);
+        return Status::Ok();
+    } catch (const ::chunkstore::master::RemoteError& e) {
+        if (e.code() == ::fstore::master::v1::CONFLICT) {
+            return Status::Ok();  // Space already exists.
+        }
+        return MapMasterCode(e.code(), e.what());
+    } catch (...) {
+        return TranslateException(std::current_exception());
+    }
+}
+
+Result<CreatedBlob> FStoreChunkAdapter::CreateBlob(SpaceTier tier,
                                                    std::string_view blob_name,
                                                    std::uint32_t preallocate_chunks,
                                                    std::string_view request_id) {
+    if (tier == SpaceTier::kColdEc && Impl::HasColdEc(config_)) {
+        try {
+            const std::uint64_t h = StableHash64(blob_name);
+            const std::uint64_t ec_seq =
+                Impl::kEcBlobSeqBit | ((h & ((1ULL << 62) - 1ULL)) ? (h & ((1ULL << 62) - 1ULL)) : 1ULL);
+            const std::uint32_t count = std::max<std::uint32_t>(1U, preallocate_chunks);
+            CreatedBlob out;
+            out.blob_seq_id = ec_seq;
+            out.space_id = 0xEC00U;
+            out.chunks.reserve(count);
+            {
+                std::lock_guard<std::mutex> lock(impl_->mu);
+                auto& next_idx = impl_->ec_blob_next_idx[ec_seq];
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const std::uint32_t idx = next_idx++;
+                    const std::string cid =
+                        std::string(Impl::kEcChunkPrefix) + EncodeBe64Hex(ec_seq) + ":" +
+                        std::to_string(idx);
+                    impl_->ec_staging[cid] = Impl::EcStagedChunk{.blob_seq_id = ec_seq, .bytes = {}};
+                    out.chunks.push_back(AllocatedChunk{
+                        .chunk_id = cid,
+                        .blob_seq_id = ec_seq,
+                        .space_id = out.space_id,
+                        .capacity = kLogicalChunkSize,
+                    });
+                }
+            }
+            impl_->PutKv(config_, "ffs_ec_name:" + std::string(blob_name), "seq",
+                         EncodeBe64Hex(ec_seq), "ec-name");
+            return out;
+        } catch (...) {
+            return TranslateException(std::current_exception());
+        }
+    }
     try {
         const auto resp = impl_->Meta(config_).create_blob(blob_name, preallocate_chunks, request_id);
         CreatedBlob out;
@@ -459,6 +651,27 @@ Result<std::vector<AllocatedChunk>> FStoreChunkAdapter::AllocateMoreChunks(
     std::uint64_t blob_seq_id,
     std::uint32_t count,
     std::string_view request_id) {
+    if (Impl::IsEcBlobSeq(blob_seq_id) && Impl::HasColdEc(config_)) {
+        const std::uint32_t n = std::max<std::uint32_t>(1U, count);
+        std::vector<AllocatedChunk> out;
+        out.reserve(n);
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        auto& next_idx = impl_->ec_blob_next_idx[blob_seq_id];
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const std::uint32_t idx = next_idx++;
+            const std::string cid =
+                std::string(Impl::kEcChunkPrefix) + EncodeBe64Hex(blob_seq_id) + ":" +
+                std::to_string(idx);
+            impl_->ec_staging[cid] = Impl::EcStagedChunk{.blob_seq_id = blob_seq_id, .bytes = {}};
+            out.push_back(AllocatedChunk{
+                .chunk_id = cid,
+                .blob_seq_id = blob_seq_id,
+                .space_id = 0xEC00U,
+                .capacity = kLogicalChunkSize,
+            });
+        }
+        return out;
+    }
     try {
         const auto resp = impl_->Meta(config_).allocate_chunks(blob_seq_id, count, request_id);
         std::vector<AllocatedChunk> out;
@@ -474,8 +687,20 @@ Result<std::vector<AllocatedChunk>> FStoreChunkAdapter::AllocateMoreChunks(
 }
 
 Result<std::optional<std::uint64_t>> FStoreChunkAdapter::LookupBlobByName(
-    SpaceTier /*tier*/,
+    SpaceTier tier,
     std::string_view blob_name) {
+    if (tier == SpaceTier::kColdEc && Impl::HasColdEc(config_)) {
+        try {
+            auto val = impl_->GetKv(config_, "ffs_ec_name:" + std::string(blob_name), "seq");
+            if (!val.has_value() || val->empty()) return std::optional<std::uint64_t>{std::nullopt};
+            char* endptr = nullptr;
+            const std::uint64_t seq = std::strtoull(val->c_str(), &endptr, 16);
+            if (endptr == val->c_str()) return std::optional<std::uint64_t>{std::nullopt};
+            return std::optional<std::uint64_t>{seq};
+        } catch (...) {
+            return TranslateException(std::current_exception());
+        }
+    }
     try {
         const auto resp = impl_->Meta(config_).get_blob(blob_name, false);
         if (resp.blob().deleted()) {
@@ -503,6 +728,12 @@ Result<std::vector<AllocatedChunk>> FStoreChunkAdapter::AllocateChunks(
 }
 
 Status FStoreChunkAdapter::CreateChunk(const AllocatedChunk& chunk) {
+    if (Impl::IsEcChunkId(chunk.chunk_id)) {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        auto& st = impl_->ec_staging[chunk.chunk_id];
+        if (st.blob_seq_id == 0) st.blob_seq_id = chunk.blob_seq_id;
+        return Status::Ok();
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
         try {
             auto route = impl_->Resolve(config_, chunk.chunk_id, attempt > 0);
@@ -523,6 +754,21 @@ Result<std::uint64_t> FStoreChunkAdapter::Append(std::string_view chunk_id,
                                                  std::uint64_t offset,
                                                  const BufferHandle& data,
                                                  std::uint32_t wait_timeout_ms) {
+    if (Impl::IsEcChunkId(chunk_id)) {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        auto it = impl_->ec_staging.find(std::string(chunk_id));
+        if (it == impl_->ec_staging.end()) {
+            return Status::Error(ErrorCode::kNotFound, "EC staging chunk not found");
+        }
+        auto& buf = it->second.bytes;
+        if (offset != buf.size()) {
+            return Status::Error(ErrorCode::kOffsetConflict, "EC staging append offset mismatch");
+        }
+        if (!data.empty()) {
+            buf.append(reinterpret_cast<const char*>(data.data()), data.size());
+        }
+        return static_cast<std::uint64_t>(buf.size());
+    }
     try {
         auto route = impl_->Resolve(config_, chunk_id, false);
         butil::IOBuf payload;
@@ -539,6 +785,17 @@ Result<std::uint64_t> FStoreChunkAdapter::Append(std::string_view chunk_id,
 Result<std::uint64_t> FStoreChunkAdapter::SyncChunk(
     std::string_view chunk_id,
     std::optional<std::uint64_t> expected_length) {
+    if (Impl::IsEcChunkId(chunk_id)) {
+        std::lock_guard<std::mutex> lock(impl_->mu);
+        auto it = impl_->ec_staging.find(std::string(chunk_id));
+        if (it == impl_->ec_staging.end()) {
+            return Status::Error(ErrorCode::kNotFound, "EC staging chunk not found");
+        }
+        if (expected_length.has_value() && it->second.bytes.size() != *expected_length) {
+            return Status::Error(ErrorCode::kConflict, "EC staging length mismatch");
+        }
+        return static_cast<std::uint64_t>(it->second.bytes.size());
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
         try {
             auto route = impl_->Resolve(config_, chunk_id, attempt > 0);
@@ -555,6 +812,64 @@ Result<std::uint64_t> FStoreChunkAdapter::SyncChunk(
 
 Result<std::uint64_t> FStoreChunkAdapter::FreezeChunk(std::string_view chunk_id,
                                                       std::uint64_t expected_length) {
+    if (Impl::IsEcChunkId(chunk_id)) {
+        try {
+            std::string payload;
+            std::uint64_t blob_seq_id = 0;
+            {
+                std::lock_guard<std::mutex> lock(impl_->mu);
+                auto it = impl_->ec_staging.find(std::string(chunk_id));
+                if (it == impl_->ec_staging.end()) {
+                    return Status::Error(ErrorCode::kNotFound, "EC staging chunk not found");
+                }
+                if (it->second.bytes.size() != expected_length) {
+                    return Status::Error(ErrorCode::kConflict, "EC freeze expected_length mismatch");
+                }
+                blob_seq_id = it->second.blob_seq_id;
+                payload = std::move(it->second.bytes);
+                impl_->ec_staging.erase(it);
+            }
+            // Allocate a real FMaster-managed EC PG placement via FMeta EC pool, then encode
+            // and stripe RS(k+m) shards across those exact distinct FServers using EcBlobTier.
+            const auto ec_alloc = impl_->EcMeta(config_).create_blob(
+                "ec-" + std::string(chunk_id) + "-" + impl_->NextKvReqId("b"), 1,
+                impl_->NextKvReqId("ec-alloc"));
+            if (ec_alloc.chunks_size() == 0) {
+                return Status::Error(ErrorCode::kIoError, "EC pool returned zero chunks");
+            }
+            const auto& route = ec_alloc.chunks(0);
+            const auto& spec = route.space().spec();
+            ::chunkstore::tier::EcPolicy policy;
+            if (spec.has_ec()) {
+                policy.data_shards = spec.ec().data_shards();
+                policy.parity_shards = spec.ec().parity_shards();
+                if (spec.ec().stripe_bytes() > 0) {
+                    policy.stripe_bytes = static_cast<std::size_t>(spec.ec().stripe_bytes());
+                }
+            }
+            std::vector<std::string> endpoints;
+            endpoints.reserve(static_cast<std::size_t>(route.pg().replicas_size()));
+            for (int i = 0; i < route.pg().replicas_size(); ++i) {
+                endpoints.push_back(route.pg().replicas(i).endpoint());
+            }
+            const auto manifest = impl_->EcTier(config_).write_ec_blob(
+                ec_alloc.blob().seq_id(), ec_alloc.blob().space_id(), payload, endpoints, policy);
+            const std::string encoded = ::chunkstore::tier::EcBlobTier::serialize_manifest(manifest);
+            impl_->PutKv(config_, "ffs_ec_m:" + std::string(chunk_id), "manifest", encoded,
+                         "ec-manifest");
+            if (blob_seq_id != 0) {
+                impl_->PutKv(config_, "ffs_ec_b:" + EncodeBe64Hex(blob_seq_id),
+                             "c/" + std::string(chunk_id), "1", "ec-blob-index");
+            }
+            {
+                std::lock_guard<std::mutex> lock(impl_->mu);
+                impl_->ec_manifests[std::string(chunk_id)] = manifest;
+            }
+            return expected_length;
+        } catch (...) {
+            return TranslateException(std::current_exception());
+        }
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
         try {
             auto route = impl_->Resolve(config_, chunk_id, attempt > 0);
@@ -573,6 +888,26 @@ Result<ChunkReadResult> FStoreChunkAdapter::ReadChunk(std::string_view chunk_id,
                                                       std::uint64_t offset,
                                                       std::size_t length,
                                                       IBufferPool& pool) {
+    if (Impl::IsEcChunkId(chunk_id)) {
+        try {
+            const auto manifest = impl_->LoadEcManifest(config_, chunk_id);
+            const std::size_t avail =
+                (offset < manifest.logical_length)
+                    ? static_cast<std::size_t>(
+                          std::min<std::uint64_t>(length, manifest.logical_length - offset))
+                    : 0U;
+            BufferHandle out = pool.Allocate(avail);
+            if (avail > 0) {
+                const std::string bytes = impl_->EcTier(config_).read_ec_blob(manifest, offset, avail);
+                if (!bytes.empty()) {
+                    std::memcpy(out.data(), bytes.data(), std::min(avail, bytes.size()));
+                }
+            }
+            return ChunkReadResult{.data = std::move(out), .state = ChunkState::kFrozen};
+        } catch (...) {
+            return TranslateException(std::current_exception());
+        }
+    }
     for (int attempt = 0; attempt < 2; ++attempt) {
         try {
             auto route = impl_->Resolve(config_, chunk_id, attempt > 0);
@@ -596,6 +931,45 @@ Result<ChunkReadResult> FStoreChunkAdapter::ReadChunk(std::string_view chunk_id,
 }
 
 Status FStoreChunkAdapter::DeleteBlob(std::uint64_t blob_seq_id) {
+    if (Impl::IsEcBlobSeq(blob_seq_id) && Impl::HasColdEc(config_)) {
+        try {
+            const std::string rk = "ffs_ec_b:" + EncodeBe64Hex(blob_seq_id);
+            ::fstore::meta::v1::KVScanRequest scan;
+            scan.set_pool(config_.meta_pool);
+            scan.set_route_key(rk);
+            scan.set_prefix("c/");
+            scan.set_limit(1024);
+            const auto resp = impl_->Meta(config_).ScanKV(std::move(scan));
+            for (const auto& entry : resp.entries()) {
+                if (entry.key().size() > 2) {
+                    const std::string cid = entry.key().substr(2);
+                    try {
+                        const auto manifest = impl_->LoadEcManifest(config_, cid);
+                        impl_->EcTier(config_).delete_ec_blob(manifest, false);
+                        if (manifest.seq_id != 0) {
+                            auto& ec_meta = impl_->EcMeta(config_);
+                            try {
+                                (void)ec_meta.finalize_blob(manifest.seq_id);
+                            } catch (...) {
+                            }
+                            try {
+                                (void)ec_meta.delete_blob(manifest.seq_id);
+                            } catch (...) {
+                            }
+                        }
+                    } catch (...) {
+                    }
+                    impl_->DeleteKv(config_, "ffs_ec_m:" + cid, "manifest", "ec-del-m");
+                    impl_->DeleteKv(config_, rk, entry.key(), "ec-del-idx");
+                    std::lock_guard<std::mutex> lock(impl_->mu);
+                    impl_->ec_manifests.erase(cid);
+                }
+            }
+            return Status::Ok();
+        } catch (...) {
+            return TranslateException(std::current_exception());
+        }
+    }
     try {
         auto& cli = impl_->Meta(config_);
         try {
@@ -732,6 +1106,14 @@ Result<ChunkReadResult> FStoreChunkAdapter::ReadChunk(std::string_view,
 }
 
 Status FStoreChunkAdapter::DeleteBlob(std::uint64_t) {
+    return NotLinkedStatus();
+}
+
+Status FStoreChunkAdapter::EnsureColdEcSpace(std::uint32_t,
+                                             std::uint32_t,
+                                             std::uint64_t,
+                                             std::uint64_t,
+                                             std::uint32_t) {
     return NotLinkedStatus();
 }
 

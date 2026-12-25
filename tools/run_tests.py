@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Configure, build, and run FFS test suites and acceptance gates.
+"""Configure, build, and run FFS test suites, sanitizers, and acceptance gates.
 
 Follows FStore's tools/run_tests.py conventions (CMake + CTest with layered
-labels: unit / integration / e2e), plus an automatic direct C++20 compiler
-fallback when CMake is unavailable on a local dev machine, and an explicit
-multi-round acceptance gate mode (--suite gate).
+labels: unit / integration / e2e), plus:
+- Automatic direct C++20 compiler fallback when CMake is unavailable locally;
+- Optional sanitizer mode (--sanitizer asan|ubsan|asan+ubsan|tsan);
+- Explicit multi-round acceptance gate mode (--suite gate).
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import json
 import os
@@ -22,7 +24,7 @@ import xml.etree.ElementTree as ET
 def positive(value):
     count = int(value)
     if count <= 0:
-        raise argparse.ArgumentTypeError("jobs must be positive")
+        raise argparse.ArgumentTypeError("value must be positive")
     return count
 
 
@@ -33,7 +35,6 @@ def detect_macos_sdk_flags():
     sdks_dir = Path("/Library/Developer/CommandLineTools/SDKs")
     if not sdks_dir.is_dir():
         return []
-    # Probe default compiler first; only override if default fails trivial C++20 header include.
     probe = subprocess.run(
         ["clang++", "-std=c++20", "-x", "c++", "-", "-fsyntax-only"],
         input="#include <memory>\nint main(){return 0;}\n",
@@ -56,12 +57,27 @@ def detect_macos_sdk_flags():
     return []
 
 
-def build_and_run_direct(source: Path, build: Path, suite: str, skip_build: bool, gate_rounds: int):
+def sanitizer_compiler_flags(sanitizer: str):
+    if sanitizer == "none":
+        return []
+    if sanitizer == "asan":
+        return ["-fsanitize=address", "-fno-omit-frame-pointer", "-g"]
+    if sanitizer == "ubsan":
+        return ["-fsanitize=undefined", "-fno-omit-frame-pointer", "-g"]
+    if sanitizer == "asan+ubsan":
+        return ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g"]
+    if sanitizer == "tsan":
+        return ["-fsanitize=thread", "-fno-omit-frame-pointer", "-g"]
+    raise ValueError(f"Unsupported sanitizer: {sanitizer}")
+
+
+def build_and_run_direct(source: Path, build: Path, suite: str, skip_build: bool, gate_rounds: int, sanitizer: str, jobs: int = 4):
     compiler = shutil.which("clang++") or shutil.which("g++")
     if not compiler:
         raise RuntimeError("Neither cmake nor clang++/g++ found in PATH")
 
     sdk_flags = detect_macos_sdk_flags()
+    san_flags = sanitizer_compiler_flags(sanitizer)
     build.mkdir(parents=True, exist_ok=True)
     reports = build / "test-results"
     reports.mkdir(exist_ok=True)
@@ -83,18 +99,23 @@ def build_and_run_direct(source: Path, build: Path, suite: str, skip_build: bool
         ("test_encoding_and_buffer", "unit", common_srcs + [source / "tests/common/test_encoding_and_buffer.cpp"]),
         ("test_pfl_and_extent", "unit", common_srcs + data_srcs + [source / "tests/data/test_pfl_and_extent.cpp"]),
         ("test_meta_engine", "unit", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "tests/meta/test_meta_engine.cpp"]),
+        ("test_block_cache", "unit", common_srcs + cache_srcs + [source / "tests/cache/test_block_cache.cpp"]),
+        ("test_usrbio_ring", "unit", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + usrbio_srcs + [source / "tests/usrbio/test_usrbio_ring.cpp"]),
         ("test_posix_conformance", "integration", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "tests/integration/test_posix_conformance.cpp"]),
         ("test_fault_injection", "integration", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "tests/integration/test_fault_injection.cpp"]),
         ("test_file_data_engine", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + [source / "tests/integration/test_file_data_engine.cpp"]),
         ("test_fuse_and_worker", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + worker_srcs + fuse_srcs + [source / "tests/integration/test_fuse_and_worker.cpp"]),
         ("test_cache_and_usrbio", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + usrbio_srcs + [source / "tests/integration/test_cache_and_usrbio.cpp"]),
         ("test_m3_scale_and_locks", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + worker_srcs + fuse_srcs + [source / "tests/integration/test_m3_scale_and_locks.cpp"]),
+        ("test_posix_model_checker", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + worker_srcs + [source / "tests/integration/test_posix_model_checker.cpp"]),
+        ("test_intercept_preload", "integration", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + usrbio_srcs + [source / "tests/integration/test_intercept_preload.cpp"]),
         ("ffs", "cli", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + usrbio_srcs + worker_srcs + fuse_srcs + [source / "src/cli/ffs_cli.cpp"]),
-        ("ffs_bench", "bench", common_srcs + data_srcs + backend_srcs + meta_srcs + [source / "benchmarks/ffs_bench.cpp"]),
+        ("ffs_bench", "bench", common_srcs + data_srcs + backend_srcs + cache_srcs + meta_srcs + client_srcs + usrbio_srcs + [source / "benchmarks/ffs_bench.cpp"]),
     ]
 
     if not skip_build:
-        for name, _, srcs in targets:
+        def compile_one(item):
+            name, _, srcs = item
             out_bin = build / name
             cmd = [
                 compiler,
@@ -104,6 +125,7 @@ def build_and_run_direct(source: Path, build: Path, suite: str, skip_build: bool
                 "-Wextra",
                 "-Werror",
                 "-O2",
+                *san_flags,
                 f"-I{source / 'src'}",
                 f"-I{source / 'tests'}",
                 *(str(s) for s in srcs),
@@ -112,6 +134,9 @@ def build_and_run_direct(source: Path, build: Path, suite: str, skip_build: bool
                 str(out_bin),
             ]
             subprocess.run(cmd, check=True)
+
+        with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+            list(pool.map(compile_one, targets))
 
     if suite == "gate":
         return run_acceptance_gate(source, build, reports, gate_rounds)
@@ -128,11 +153,17 @@ def build_and_run_direct(source: Path, build: Path, suite: str, skip_build: bool
         print("E2E suite requires a built FStore cluster; run scripts/fstore-onebox.py directly.", file=sys.stderr)
         return 2
 
+    run_env = dict(os.environ)
+    if sanitizer in ("asan", "asan+ubsan"):
+        run_env.setdefault("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+    if sanitizer == "tsan":
+        run_env.setdefault("TSAN_OPTIONS", "halt_on_error=1")
+
     log_lines = []
-    junit_suite = ET.Element("testsuite", name=f"ffs-{suite}", tests=str(len(selected)))
+    junit_suite = ET.Element("testsuite", name=f"ffs-{suite}-{sanitizer}", tests=str(len(selected)))
     failures = 0
     for name, label, cmd in selected:
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, env=run_env)
         log_lines.append(f"=== [{label}] {name} (rc={res.returncode}) ===\n{res.stdout}{res.stderr}")
         tc = ET.SubElement(junit_suite, "testcase", classname=f"ffs.{label}", name=name)
         if res.returncode != 0:
@@ -179,6 +210,12 @@ def main():
         choices=("all", "unit", "integration", "e2e", "gate"),
         default="all",
     )
+    parser.add_argument(
+        "--sanitizer",
+        choices=("none", "asan", "ubsan", "asan+ubsan", "tsan"),
+        default="none",
+        help="Optional compiler sanitizer mode",
+    )
     parser.add_argument("--jobs", type=positive, default=min(os.cpu_count() or 1, 4))
     parser.add_argument("--skip-build", action="store_true", help="Run against an existing build")
     parser.add_argument("--cmake-arg", action="append", default=[], help="Extra CMake configure argument")
@@ -191,22 +228,22 @@ def main():
 
     use_cmake = (not args.direct_compiler) and (shutil.which("cmake") is not None)
     if not use_cmake:
-        return build_and_run_direct(source, build, args.suite, args.skip_build, args.gate_rounds)
+        return build_and_run_direct(source, build, args.suite, args.skip_build, args.gate_rounds, args.sanitizer, args.jobs)
 
     if not args.skip_build:
-        subprocess.run(
-            [
-                "cmake",
-                "-S",
-                str(source),
-                "-B",
-                str(build),
-                "-DCMAKE_BUILD_TYPE=Release",
-                "-DBUILD_TESTING=ON",
-                *args.cmake_arg,
-            ],
-            check=True,
-        )
+        cmake_cmd = [
+            "cmake",
+            "-S",
+            str(source),
+            "-B",
+            str(build),
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_TESTING=ON",
+            *args.cmake_arg,
+        ]
+        if args.sanitizer != "none":
+            cmake_cmd.append(f"-DFFS_SANITIZER={args.sanitizer}")
+        subprocess.run(cmake_cmd, check=True)
         subprocess.run(["cmake", "--build", str(build), "--parallel", str(args.jobs)], check=True)
 
     reports = build / "test-results"
@@ -217,6 +254,12 @@ def main():
 
     if not (build / "CTestTestfile.cmake").is_file():
         parser.error("build directory has no CTest configuration; configure with -DBUILD_TESTING=ON")
+
+    run_env = dict(os.environ)
+    if args.sanitizer in ("asan", "asan+ubsan"):
+        run_env.setdefault("ASAN_OPTIONS", "detect_leaks=0:halt_on_error=1")
+    if args.sanitizer == "tsan":
+        run_env.setdefault("TSAN_OPTIONS", "halt_on_error=1")
 
     command = [
         "ctest",
@@ -233,7 +276,7 @@ def main():
         command.extend(["-L", "^" + args.suite + "$"])
     if "--output-junit" in subprocess.check_output(["ctest", "--help"], text=True):
         command.extend(["--output-junit", str(reports / (args.suite + ".xml"))])
-    return subprocess.run(command).returncode
+    return subprocess.run(command, env=run_env).returncode
 
 
 if __name__ == "__main__":

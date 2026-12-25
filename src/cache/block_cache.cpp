@@ -46,10 +46,17 @@ std::size_t BlockCache::ShardFor(std::string_view key) const noexcept {
 }
 
 std::string BlockCache::L2PathFor(std::string_view chunk_id, std::uint64_t block_idx) const {
-    const std::string sub = chunk_id.size() >= 2 ? std::string(chunk_id.substr(0, 2)) : "00";
+    std::string safe;
+    safe.reserve(chunk_id.size());
+    for (char c : chunk_id) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                        (c >= 'A' && c <= 'Z') || c == '-' || c == '_';
+        safe.push_back(ok ? c : '_');
+    }
+    const std::string sub = safe.size() >= 2 ? safe.substr(0, 2) : "00";
     std::filesystem::path p(opts_.l2_cache_dir);
     p /= sub;
-    p /= std::string(chunk_id) + "_" + std::to_string(block_idx) + ".blk";
+    p /= safe + "_" + std::to_string(block_idx) + ".blk";
     return p.string();
 }
 

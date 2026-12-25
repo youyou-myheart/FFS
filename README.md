@@ -35,8 +35,10 @@ FFS/
 │   ├── mpi/               (M4) MPI-IO ROMIO ADIO 驱动
 │   ├── worker/            后台维护引擎 MaintenanceWorker（Intent 恢复 / 单文件 Compaction / 冷热 EC 分层 / 目录在线分裂 / 物理 GC）
 │   └── cli/               统一命令行工具 (ffs)
-├── tests/                 单元测试、POSIX 语义测试与故障验证
-└── benchmarks/            (M2+) IOR / mdtest / Checkpoint 基准套件
+├── tests/                 单元测试（含 BlockCache/USRBIO）、POSIX 边界与故障注入、POSIX Model Checker、LD_PRELOAD 与真实 FStore E2E
+├── tools/                 统一构建/测试/Sanitizer 入口 (run_tests.py) 与四层一键验收编排 (run_acceptance.py)
+├── scripts/               真实 10 节点 FStore Onebox（RS 4+2 EC + HPC + Failover + 双 FUSE3 + LD_PRELOAD + 集群性能门禁）
+└── benchmarks/            双后端（内存 / 真实 FStore）压测与多轮性能回归门禁 (ffs_bench, ffs_acceptance_gate.py)
 ```
 
 ## 编译、测试与验收
@@ -44,13 +46,16 @@ FFS/
 核心库与内存参考后端测试仅依赖 C++20 编译器（开启 FStore/FUSE3 适配需在 Linux 上配置对应依赖）：
 
 ```sh
-# 一键运行全部 unit + integration 测试（输出日志与 JUnit XML）
+# 1. 一键运行全部 unit + integration 测试（输出日志与 JUnit XML）
 python3 tools/run_tests.py --build-dir build --suite all
-python3 tools/run_tests.py --build-dir build --skip-build --suite unit
-python3 tools/run_tests.py --build-dir build --skip-build --suite integration
+python3 tools/run_tests.py --build-dir build-asan --suite all --sanitizer asan+ubsan
+python3 tools/run_tests.py --build-dir build-tsan --suite all --sanitizer tsan
 
-# 运行多轮显式性能验收门禁（输出 raw.json / summary.json）
+# 2. 运行多轮显式性能验收门禁（输出 raw.json / summary.json）
 python3 tools/run_tests.py --build-dir build --suite gate --gate-rounds 5
+
+# 3. 一键四层验收编排（Release UT + Gate + ASan+UBSan + TSan + 可选真实 FStore Onebox）
+python3 -B tools/run_acceptance.py --output /tmp/ffs-acceptance-run1
 ```
 
 使用 CMake 显式开启完整 FStore 后端与 Protobuf：

@@ -16,6 +16,18 @@ target_link_libraries(test_meta_engine PRIVATE ffs_meta ffs_backend ffs_data ffs
 add_test(NAME test_meta_engine COMMAND test_meta_engine)
 set_tests_properties(test_meta_engine PROPERTIES LABELS "unit")
 
+add_executable(test_block_cache cache/test_block_cache.cpp)
+target_include_directories(test_block_cache PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_block_cache PRIVATE ffs_cache ffs_common Threads::Threads)
+add_test(NAME test_block_cache COMMAND test_block_cache)
+set_tests_properties(test_block_cache PROPERTIES LABELS "unit")
+
+add_executable(test_usrbio_ring usrbio/test_usrbio_ring.cpp)
+target_include_directories(test_usrbio_ring PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_usrbio_ring PRIVATE ffs_usrbio ffs_client ffs_cache ffs_meta ffs_backend ffs_data ffs_common Threads::Threads)
+add_test(NAME test_usrbio_ring COMMAND test_usrbio_ring)
+set_tests_properties(test_usrbio_ring PROPERTIES LABELS "unit")
+
 add_executable(test_posix_conformance integration/test_posix_conformance.cpp)
 target_include_directories(test_posix_conformance PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(test_posix_conformance PRIVATE ffs_meta ffs_backend ffs_data ffs_common)
@@ -51,6 +63,18 @@ target_include_directories(test_m3_scale_and_locks PRIVATE ${CMAKE_SOURCE_DIR}/s
 target_link_libraries(test_m3_scale_and_locks PRIVATE ffs_fuse ffs_worker ffs_client ffs_cache ffs_meta ffs_backend ffs_data ffs_common)
 add_test(NAME test_m3_scale_and_locks COMMAND test_m3_scale_and_locks)
 set_tests_properties(test_m3_scale_and_locks PROPERTIES LABELS "integration")
+
+add_executable(test_posix_model_checker integration/test_posix_model_checker.cpp)
+target_include_directories(test_posix_model_checker PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_posix_model_checker PRIVATE ffs_worker ffs_client ffs_cache ffs_meta ffs_backend ffs_data ffs_common Threads::Threads)
+add_test(NAME test_posix_model_checker COMMAND test_posix_model_checker)
+set_tests_properties(test_posix_model_checker PROPERTIES LABELS "integration")
+
+add_executable(test_intercept_preload integration/test_intercept_preload.cpp)
+target_include_directories(test_intercept_preload PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(test_intercept_preload PRIVATE ffs_usrbio ffs_client ffs_cache ffs_meta ffs_backend ffs_data ffs_common Threads::Threads)
+add_test(NAME test_intercept_preload COMMAND test_intercept_preload $<TARGET_FILE:ffs_intercept>)
+set_tests_properties(test_intercept_preload PROPERTIES LABELS "integration")
 
 if(FFS_ENABLE_FSTORE)
     add_executable(ffs_e2e_test e2e/ffs_e2e_test.cpp)

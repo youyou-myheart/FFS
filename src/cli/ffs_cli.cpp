@@ -23,7 +23,7 @@ void PrintUsage() {
         << " FUSE3=" << (ffsys::fuse::IsFuse3Linked() ? "ON" : "OFF") << "\n\n"
         << "Usage:\n"
         << "  ffs format --master <addr> --meta-pool <pool> [--hot-space <space>] <fs_name>\n"
-        << "  ffs mount  --master <addr> --meta-pool <pool> [--hot-space <space>] [--cache-dir <dir>] [--usrbio-shm <path>] [--debug] <mountpoint>\n"
+        << "  ffs mount  --master <addr> --meta-pool <pool> [--hot-space <space>] [--cold-ec-space <space>] [--cache-dir <dir>] [--usrbio-shm <path>] [--debug] <mountpoint>\n"
         << "  ffs gc     --master <addr> --meta-pool <pool>\n"
         << "  ffs cache warmup --master <addr> --meta-pool <pool> --cache-dir <dir> <ino>\n"
         << "  ffs stripe show-default\n"
@@ -114,6 +114,8 @@ bool ParseFStoreArgs(int argc, char** argv, int start_idx, CliCommonArgs& out) {
             out.cfg.meta_pool = argv[++i];
         } else if (arg == "--hot-space" && i + 1 < argc) {
             out.cfg.hot_space = argv[++i];
+        } else if (arg == "--cold-ec-space" && i + 1 < argc) {
+            out.cfg.cold_ec_space = argv[++i];
         } else if (arg == "--cache-dir" && i + 1 < argc) {
             out.cache_dir = argv[++i];
         } else if (arg == "--usrbio-shm" && i + 1 < argc) {
