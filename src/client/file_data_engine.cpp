@@ -56,9 +56,9 @@ std::uint64_t FileWriteSession::allocated_chunks() const noexcept {
 }
 
 bool FileWriteSession::HasPendingWrites() const noexcept {
-    if (!pending_extents_.empty()) return true;
+    if (!pending_extents_.empty() || !inflight_writes_.empty()) return true;
     for (const auto& lane : lanes_) {
-        if (!lane.write_buf.empty()) return true;
+        if (lane.write_buf_len > 0) return true;
     }
     return false;
 }
@@ -78,13 +78,114 @@ void FileWriteSession::RecordPendingExtent(Extent ext) {
     pending_extents_.push_back(std::move(ext));
 }
 
+Status FileWriteSession::ReapOneInflight() {
+    if (inflight_writes_.empty()) return Status::Ok();
+    auto task = std::move(inflight_writes_.front());
+    inflight_writes_.pop_front();
+    auto res = task.get();
+    if (!res) return res.status();
+    RecordPendingExtent(std::move(res.value()));
+    return Status::Ok();
+}
+
+Status FileWriteSession::ReapAllInflight() {
+    Status first_err = Status::Ok();
+    while (!inflight_writes_.empty()) {
+        Status st = ReapOneInflight();
+        if (!st && first_err.ok()) first_err = st;
+    }
+    return first_err;
+}
+
+Result<Extent> FileWriteSession::WriteOwnedBufferToChunk(const backend::AllocatedChunk& ch,
+                                                         std::uint64_t file_offset,
+                                                         BufferHandle buf,
+                                                         std::size_t len) {
+    // Runs on an AsyncExecutor worker thread: call synchronous IChunkEngine methods directly
+    // to avoid nested AsyncExecutor::Default() thread-pool starvation deadlocks!
+    if (auto st = engine_.chunks_.CreateChunk(ch); !st) {
+        return st;
+    }
+    if (len <= engine_.opts_.max_rpc_bytes && buf.size() == len) {
+        // True zero-copy fast path: pass aligned BufferHandle straight into Append
+        // (backed by butil::IOBuf::append_user_data on FStore).
+        auto app = engine_.chunks_.Append(ch.chunk_id, 0, buf);
+        if (!app) return app.status();
+    } else {
+        std::uint64_t written = 0;
+        while (written < len) {
+            const std::size_t take = std::min<std::size_t>(
+                engine_.opts_.max_rpc_bytes, len - static_cast<std::size_t>(written));
+            BufferHandle slice = engine_.pool_.Allocate(take);
+            std::memcpy(slice.data(), buf.data() + written, take);
+            auto app = engine_.chunks_.Append(ch.chunk_id, written, slice);
+            if (!app) return app.status();
+            written += take;
+        }
+    }
+
+    ChunkState final_state = ChunkState::kOpen;
+    if (engine_.opts_.freeze_on_commit) {
+        auto frz = engine_.chunks_.FreezeChunk(ch.chunk_id, len);
+        if (!frz) return frz.status();
+        final_state = ChunkState::kFrozen;
+    } else {
+        auto synced = engine_.chunks_.SyncChunk(ch.chunk_id, len);
+        if (!synced) return synced.status();
+    }
+
+    return Extent{
+        .file_offset = file_offset,
+        .length = len,
+        .commit_gen = 0,
+        .chunk_id = ch.chunk_id,
+        .chunk_offset = 0,
+        .blob_seq_id = ch.blob_seq_id,
+        .space_id = ch.space_id,
+        .state = final_state,
+        .crc32c = 0,
+        .packed = false,
+        .is_hole = false,
+        .logical_chunk_idx = file_offset / effective_stripe_size_,
+    };
+}
+
+Status FileWriteSession::SubmitAsyncChunkBuffer(BlobLane& lane,
+                                                std::uint64_t file_offset,
+                                                BufferHandle buf,
+                                                std::size_t len) {
+    // Reap oldest in-flight write if pipeline is full.
+    const std::size_t max_in = std::max<std::uint32_t>(1U, opts_.max_inflight_writes);
+    while (inflight_writes_.size() >= max_in) {
+        if (auto st = ReapOneInflight(); !st) return st;
+    }
+    // Reuse this lane's existing Segment Blob: allocate a fresh chunk from the same Blob!
+    auto ch_res = TakeNextChunk(lane);
+    if (!ch_res) return ch_res.status();
+    backend::AllocatedChunk ch = std::move(ch_res.value());
+    inflight_writes_.push_back(AsyncExecutor::Default().Submit(
+        [this, ch = std::move(ch), file_offset, buf = std::move(buf), len]() mutable {
+            return WriteOwnedBufferToChunk(ch, file_offset, std::move(buf), len);
+        }));
+    return Status::Ok();
+}
+
 Status FileWriteSession::DrainLaneBuffer(BlobLane& lane) {
-    if (lane.write_buf.empty()) return Status::Ok();
-    std::vector<std::byte> to_write;
-    to_write.swap(lane.write_buf);
+    if (lane.write_buf_len == 0) return Status::Ok();
+    BufferHandle buf = std::move(lane.write_buf);
+    const std::size_t len = lane.write_buf_len;
     const std::uint64_t off = lane.write_buf_file_offset;
+    lane.write_buf_len = 0;
     lane.write_buf_file_offset = 0;
-    auto ext_res = WriteSlotPayload(off, to_write);
+
+    // When async multi-inflight pipelining is enabled AND we have a full/large buffer
+    // (or non-packed mode), dispatch straight to background Chunk pipeline across FServers!
+    if (opts_.max_inflight_writes > 1 &&
+        (!opts_.pack_writes_in_open_chunk || len >= opts_.write_buffer_bytes)) {
+        return SubmitAsyncChunkBuffer(lane, off, std::move(buf), len);
+    }
+
+    auto ext_res = WriteSlotPayload(off, std::span<const std::byte>(buf.data(), len));
     if (!ext_res) return ext_res.status();
     RecordPendingExtent(std::move(ext_res.value()));
     return Status::Ok();
@@ -231,7 +332,7 @@ Result<std::vector<backend::AllocatedChunk>> FileWriteSession::TakeChunkBatch(Bl
 Result<Extent> FileWriteSession::WritePayloadToChunk(const backend::AllocatedChunk& ch,
                                                      std::uint64_t file_offset,
                                                      std::span<const std::byte> payload) {
-    if (auto st = engine_.chunks_.CreateChunkAsync(ch).get(); !st) {
+    if (auto st = engine_.chunks_.CreateChunk(ch); !st) {
         return st;
     }
     std::uint64_t written = 0;
@@ -240,18 +341,18 @@ Result<Extent> FileWriteSession::WritePayloadToChunk(const backend::AllocatedChu
             engine_.opts_.max_rpc_bytes, payload.size() - static_cast<std::size_t>(written));
         BufferHandle buf = engine_.pool_.Allocate(take);
         std::memcpy(buf.data(), payload.data() + written, take);
-        auto app = engine_.chunks_.AppendAsync(ch.chunk_id, written, std::move(buf)).get();
+        auto app = engine_.chunks_.Append(ch.chunk_id, written, buf);
         if (!app) return app.status();
         written += take;
     }
 
     ChunkState final_state = ChunkState::kOpen;
     if (engine_.opts_.freeze_on_commit) {
-        auto frz = engine_.chunks_.FreezeChunkAsync(ch.chunk_id, payload.size()).get();
+        auto frz = engine_.chunks_.FreezeChunk(ch.chunk_id, payload.size());
         if (!frz) return frz.status();
         final_state = ChunkState::kFrozen;
     } else {
-        auto synced = engine_.chunks_.SyncChunkAsync(ch.chunk_id, payload.size()).get();
+        auto synced = engine_.chunks_.SyncChunk(ch.chunk_id, payload.size());
         if (!synced) return synced.status();
     }
 
@@ -499,35 +600,46 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
         data_pos += take;
     }
 
-    // High-throughput buffered + deferred-commit streaming write fast path:
-    // coalesces contiguous writes up to write_buffer_bytes before streaming large Append RPCs
-    // and defers CommitExtentsBatch until chunk rollover or Flush()/Close().
+    // High-throughput zero-copy buffered + async pipelined + deferred-commit streaming write path:
+    // coalesces contiguous writes in an aligned BufferHandle up to write_buffer_bytes, then
+    // dispatches zero-copy async chunk writes across FServers without blocking the caller.
     if (opts_.defer_extent_commit && detached_commit_gen == 0) {
         for (const auto& sl : slices) {
             auto sub = data.subspan(sl.data_pos, sl.length);
             BlobLane& lane = lanes_[sl.lane_idx];
             if (opts_.write_buffer_bytes > 0 && sub.size() < opts_.write_buffer_bytes) {
                 const bool contiguous =
-                    !lane.write_buf.empty() &&
-                    (lane.write_buf_file_offset + lane.write_buf.size() == sl.file_offset) &&
+                    (lane.write_buf_len > 0) &&
+                    (lane.write_buf_file_offset + lane.write_buf_len == sl.file_offset) &&
                     ((lane.write_buf_file_offset / effective_stripe_size_) ==
                      (sl.file_offset / effective_stripe_size_));
-                if (!lane.write_buf.empty() &&
-                    (!contiguous || lane.write_buf.size() + sub.size() > opts_.write_buffer_bytes)) {
+                if (lane.write_buf_len > 0 &&
+                    (!contiguous || lane.write_buf_len + sub.size() > opts_.write_buffer_bytes)) {
                     if (auto st = DrainLaneBuffer(lane); !st) return st;
                 }
-                if (lane.write_buf.empty()) {
+                if (lane.write_buf_len == 0) {
+                    lane.write_buf = engine_.pool_.Allocate(opts_.write_buffer_bytes);
                     lane.write_buf_file_offset = sl.file_offset;
                 }
-                lane.write_buf.insert(lane.write_buf.end(), sub.begin(), sub.end());
-                if (lane.write_buf.size() >= opts_.write_buffer_bytes) {
+                std::memcpy(lane.write_buf.data() + lane.write_buf_len, sub.data(), sub.size());
+                lane.write_buf_len += sub.size();
+                if (lane.write_buf_len >= opts_.write_buffer_bytes) {
                     if (auto st = DrainLaneBuffer(lane); !st) return st;
                 }
             } else {
                 if (auto st = DrainLaneBuffer(lane); !st) return st;
-                auto ext_res = WriteSlotPayload(sl.file_offset, sub);
-                if (!ext_res) return ext_res.status();
-                RecordPendingExtent(std::move(ext_res.value()));
+                if (opts_.max_inflight_writes > 1) {
+                    BufferHandle owned = engine_.pool_.Allocate(sub.size());
+                    std::memcpy(owned.data(), sub.data(), sub.size());
+                    if (auto st = SubmitAsyncChunkBuffer(lane, sl.file_offset, std::move(owned), sub.size());
+                        !st) {
+                        return st;
+                    }
+                } else {
+                    auto ext_res = WriteSlotPayload(sl.file_offset, sub);
+                    if (!ext_res) return ext_res.status();
+                    RecordPendingExtent(std::move(ext_res.value()));
+                }
             }
         }
         pending_max_size_ = std::max(pending_max_size_, new_size);
@@ -609,9 +721,8 @@ Result<std::size_t> FileWriteSession::WriteString(std::uint64_t offset,
 
 Status FileWriteSession::FlushLane(BlobLane& lane) {
     if (lane.active_chunk.has_value() && lane.active_chunk_offset > 0) {
-        auto frz = engine_.chunks_.FreezeChunkAsync(lane.active_chunk->chunk_id,
-                                                    lane.active_chunk_offset)
-                       .get();
+        auto frz = engine_.chunks_.FreezeChunk(lane.active_chunk->chunk_id,
+                                               lane.active_chunk_offset);
         lane.active_chunk.reset();
         lane.active_chunk_offset = 0;
         if (!frz) return frz.status();
@@ -621,12 +732,28 @@ Status FileWriteSession::FlushLane(BlobLane& lane) {
 
 Status FileWriteSession::Flush() {
     Status first_err = Status::Ok();
+    // 1. Drain any remaining partial write buffers across all lanes.
     for (auto& lane : lanes_) {
         if (auto st = DrainLaneBuffer(lane); !st && first_err.ok()) first_err = st;
     }
+    // 2. Reap all concurrent in-flight chunk writes.
+    if (auto st = ReapAllInflight(); !st && first_err.ok()) first_err = st;
+    // 3. Freeze any remaining active open chunks across all lanes in parallel!
+    std::vector<AsyncTask<Status>> freeze_tasks;
     for (auto& lane : lanes_) {
-        if (auto st = FlushLane(lane); !st && first_err.ok()) first_err = st;
+        if (lane.active_chunk.has_value() && lane.active_chunk_offset > 0) {
+            if (lanes_.size() > 1) {
+                freeze_tasks.push_back(AsyncExecutor::Default().Submit(
+                    [this, &lane]() { return FlushLane(lane); }));
+            } else {
+                if (auto st = FlushLane(lane); !st && first_err.ok()) first_err = st;
+            }
+        }
     }
+    for (auto& t : freeze_tasks) {
+        if (auto st = t.get(); !st && first_err.ok()) first_err = st;
+    }
+    // 4. Commit all accumulated extents in ONE single CommitExtentsBatch RPC!
     if (auto st = CommitPendingExtents(); !st && first_err.ok()) first_err = st;
     return first_err;
 }
@@ -636,13 +763,29 @@ Status FileWriteSession::Close() {
     Status flush_st = Flush();
     closed_ = true;
     Status first_seal_err = Status::Ok();
+    std::vector<AsyncTask<Status>> seal_tasks;
     for (auto& lane : lanes_) {
         lane.ready_chunks.clear();
         if (lane.blob_seq_id != 0) {
-            Status seal_st = engine_.meta_.SealSegment(ino_, lane.blob_seq_id, lane.allocated_chunks);
-            if (!seal_st && seal_st.code() != ErrorCode::kNotFound && first_seal_err.ok()) {
-                first_seal_err = seal_st;
+            if (lanes_.size() > 1) {
+                const std::uint64_t bid = lane.blob_seq_id;
+                const std::uint64_t alloc = lane.allocated_chunks;
+                seal_tasks.push_back(AsyncExecutor::Default().Submit([this, bid, alloc]() {
+                    return engine_.meta_.SealSegment(ino_, bid, alloc);
+                }));
+            } else {
+                Status seal_st =
+                    engine_.meta_.SealSegment(ino_, lane.blob_seq_id, lane.allocated_chunks);
+                if (!seal_st && seal_st.code() != ErrorCode::kNotFound && first_seal_err.ok()) {
+                    first_seal_err = seal_st;
+                }
             }
+        }
+    }
+    for (auto& t : seal_tasks) {
+        Status seal_st = t.get();
+        if (!seal_st && seal_st.code() != ErrorCode::kNotFound && first_seal_err.ok()) {
+            first_seal_err = seal_st;
         }
     }
     if (!flush_st) return flush_st;

@@ -247,8 +247,9 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
             sopts.pack_writes_in_open_chunk = true;
             sopts.defer_extent_commit = true;
             sopts.write_buffer_bytes = 4ULL * 1024ULL * 1024ULL;
-            sopts.preallocate_chunks = 4;
-            sopts.refill_chunks = 4;
+            sopts.max_inflight_writes = 4;
+            sopts.preallocate_chunks = 8;
+            sopts.refill_chunks = 8;
             stream_ws = cold_data.OpenWriteSession(
                 my_file, run_tag + "-fws-" + std::to_string(tid), sopts);
         }

@@ -53,6 +53,9 @@ struct WriteSessionOptions {
     // CommitExtentsBatch until chunk rollover or Flush()/Close().
     bool defer_extent_commit = false;
     std::size_t write_buffer_bytes = 4ULL * 1024ULL * 1024ULL;
+    // Maximum concurrent in-flight chunk writes pipelined across FServers when
+    // defer_extent_commit == true (1 = synchronous, 4..8 = async double/multi-buffered pipeline).
+    std::uint32_t max_inflight_writes = 4;
 };
 
 class FileDataEngine;
@@ -109,8 +112,9 @@ private:
         std::deque<backend::AllocatedChunk> ready_chunks;
         std::optional<backend::AllocatedChunk> active_chunk;
         std::uint64_t active_chunk_offset = 0;
-        // Contiguous in-memory write coalescing buffer (used when defer_extent_commit == true).
-        std::vector<std::byte> write_buf;
+        // Zero-copy aligned write coalescing buffer (used when defer_extent_commit == true).
+        BufferHandle write_buf;
+        std::size_t write_buf_len = 0;
         std::uint64_t write_buf_file_offset = 0;
     };
 
@@ -119,6 +123,12 @@ private:
     Status EnsureLaneSegmentCreated(BlobLane& lane);
     Result<backend::AllocatedChunk> TakeNextChunk(BlobLane& lane);
     Result<std::vector<backend::AllocatedChunk>> TakeChunkBatch(BlobLane& lane, std::size_t count);
+    Status ReapOneInflight();
+    Status ReapAllInflight();
+    Status SubmitAsyncChunkBuffer(BlobLane& lane,
+                                  std::uint64_t file_offset,
+                                  BufferHandle buf,
+                                  std::size_t len);
     Status DrainLaneBuffer(BlobLane& lane);
     Status FlushLane(BlobLane& lane);
     void RecordPendingExtent(Extent ext);
@@ -126,6 +136,10 @@ private:
     Result<Extent> WritePayloadToChunk(const backend::AllocatedChunk& initial_chunk,
                                        std::uint64_t file_offset,
                                        std::span<const std::byte> payload);
+    Result<Extent> WriteOwnedBufferToChunk(const backend::AllocatedChunk& ch,
+                                           std::uint64_t file_offset,
+                                           BufferHandle buf,
+                                           std::size_t len);
     Result<Extent> WriteSlotPayload(std::uint64_t file_offset,
                                     std::span<const std::byte> payload);
 
@@ -138,6 +152,7 @@ private:
     std::uint64_t effective_stripe_size_ = kLogicalChunkSize;
     std::optional<InodeAttr> cached_attr_;
     std::vector<BlobLane> lanes_;
+    std::deque<AsyncTask<Result<Extent>>> inflight_writes_;
     std::vector<Extent> pending_extents_;
     std::uint64_t pending_max_size_ = 0;
     bool closed_ = false;

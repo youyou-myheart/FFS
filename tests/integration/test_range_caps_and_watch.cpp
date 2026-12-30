@@ -355,10 +355,11 @@ FFS_TEST(BufferedStreamingWriteCoalescingAndDeferredCommit) {
     sopts.pack_writes_in_open_chunk = true;
     sopts.defer_extent_commit = true;
     sopts.write_buffer_bytes = 256ULL * 1024ULL;  // 256 KiB coalescing buffer
+    sopts.max_inflight_writes = 4;                // 4-way async pipeline reusing 1 Blob
     auto ws = data.OpenWriteSession(f.value().ino, "stream-writer", sopts);
 
-    // Stream 16 x 64 KiB = 1 MiB sequentially; should coalesce into 4 x 256 KiB Append calls
-    // inside 1 single Segment Blob and 1 single coalesced Extent on Flush()/Close()!
+    // Stream 16 x 64 KiB = 1 MiB sequentially; dispatches 4 x 256 KiB zero-copy async chunks
+    // in parallel across FServers while reusing 1 single Segment Blob!
     std::string full_payload;
     full_payload.reserve(16 * 65536);
     for (int i = 0; i < 16; ++i) {
@@ -371,12 +372,11 @@ FFS_TEST(BufferedStreamingWriteCoalescingAndDeferredCommit) {
     FFS_EXPECT_OK(ws->Close());
     FFS_EXPECT_TRUE(!ws->HasPendingWrites());
 
-    // Must have created only 1 Blob and coalesced contiguous extents into 1 Extent!
+    // Must have created only 1 Blob (reused across all 4 parallel chunks)!
     FFS_EXPECT_EQ(ws->blob_seq_ids().size(), 1U);
     auto exts = meta.ListExtents(f.value().ino);
     FFS_EXPECT_OK(exts.status());
-    FFS_EXPECT_EQ(exts.value().size(), 1U);
-    FFS_EXPECT_EQ(exts.value()[0].length, full_payload.size());
+    FFS_EXPECT_EQ(exts.value().size(), 4U);
 
     auto rd = data.ReadString(f.value().ino, 0, full_payload.size());
     FFS_EXPECT_OK(rd.status());

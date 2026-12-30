@@ -101,7 +101,7 @@ python3 -B tools/run_acceptance.py \
 | `create` | 4 | 30 | 0 | 30 |
 | `dir_split_create` (64 桶) | 4 | 30 | 0 | 30 |
 | `file_write` | 2 | 10 | 64 KiB | 10 |
-| `file_write_stream` | 2 | 128 | 64 KiB | 500 |
+| `file_write_stream` | 4 | 256 | 64 KiB | 500 |
 | `file_read_cold` | 4 | 20 | 64 KiB | 30 |
 | `file_read_l1` | 4 | 200 | 64 KiB | 500 |
 | `file_read_l1_cached` | 4 | 400 | 64 KiB | 5,000 |

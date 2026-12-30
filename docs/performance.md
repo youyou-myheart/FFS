@@ -34,8 +34,8 @@
 | `getattr_cached-4-0`（MetaCache） | 4 | 0 | **21,839,497.17** | — | **0.04** | **0.08** | 50,000 | PASS |
 | `create-4-0`（单目录创建，并行孤儿清理） | 4 | 0 | **517.22** | — | 7,171.39 | 16,801.14 | 30 | PASS |
 | `dir_split_create-4-0`（64 分片目录创建） | 4 | 0 | **532.15** | — | 6,922.28 | 15,073.15 | 30 | PASS |
-| `file_write-2-65536`（逐次 Open+Close 同步小块写） | 2 | 64 KiB | **194.05** | 12.13 | 9,982.53 | 11,819.30 | 10 | PASS |
-| `file_write_stream-2-65536`（缓冲聚合 + 延迟批量提交，含 Flush/Freeze/Seal） | 2 | 64 KiB | **2,175.55** | **135.97** | **9.69** | 35,610.74 | 500 | PASS |
+| `file_write-2-65536`（逐次 Open+Close 同步小块写） | 2 | 64 KiB | **176.34** | 11.02 | 10,999.69 | 14,841.05 | 10 | PASS |
+| `file_write_stream-4-65536`（零拷贝缓冲 + 4-way 异步流水线 + 延迟批量提交，含 Flush/Freeze/Seal） | 4 | 64 KiB | **2,628.00** | **164.25**（峰值 190.9，3 副本物理写 ~493 MB/s） | **13.11** | **282.96** | 500 | PASS |
 | `file_read_cold-4-65536`（远端 FStore 冷读） | 4 | 64 KiB | **6,700.73** | 418.80 | 562.02 | 993.74 | 30 | PASS |
 | `file_read_l1-4-65536`（仅 L1 BlockCache） | 4 | 64 KiB | **11,522.78** | 720.17 | 337.86 | 481.82 | 500 | PASS |
 | `file_read_l1_cached-4-65536`（L1 + MetaCache + ExtentCache） | 4 | 64 KiB | **2,174,752.21** | **135,922.01** (~132.7 GiB/s) | **1.59** | **2.09** | 5,000 | PASS |
@@ -49,7 +49,7 @@
 | `meta_cache_getattr_speedup` | `getattr-4-0` | `getattr_cached-4-0` | 26,184.44 | 21,839,497.17 | **834.06×** | **-99.97%** (143.41 → 0.04 μs) | 10.0× | PASS |
 | `l1_block_cache_speedup` | `file_read_cold-4-65536` | `file_read_l1-4-65536` | 6,700.73 | 11,522.78 | **1.72×** | **-39.88%** (562.02 → 337.86 μs) | 1.2× | PASS |
 | `l1_plus_meta_cache_speedup` | `file_read_cold-4-65536` | `file_read_l1_cached-4-65536` | 6,700.73 | 2,174,752.21 | **324.55×** | **-99.72%** (562.02 → 1.59 μs) | 5.0× | PASS |
-| `buffered_stream_write_speedup` | `file_write-2-65536` | `file_write_stream-2-65536` | 194.05 | 2,175.55 | **11.21×** | **-99.90%** (9,982.53 → 9.69 μs) | 5.0× | PASS |
+| `buffered_stream_write_speedup` | `file_write-2-65536` | `file_write_stream-4-65536` | 176.34 | 2,628.00 | **14.90×** | **-99.88%** (10,999.69 → 13.11 μs) | 5.0× | PASS |
 
 ---
 
@@ -69,7 +69,7 @@
 | `extent_commit-4-0` | 4 | 0 | **243,592.52** | — | 3.29 | 137.58 | 20,000 | PASS |
 | `extent_scan-4-0` | 4 | 0 | **1,191,056.95** | — | 1.04 | 29.40 | 30,000 | PASS |
 | `chunk_io-4-4096` | 4 | 4 KiB | **146,424.03** | 571.97 | 7.09 | 213.32 | 15,000 | PASS |
-| `file_write_stream-4-65536` | 4 | 64 KiB | **34,537.71** | **2,158.61** (~2.11 GiB/s) | 10.30 | 4,292.98 | 5,000 | PASS |
+| `file_write_stream-4-65536` | 4 | 64 KiB | **56,761.09** | **3,547.57** (~3.46 GiB/s) | 14.79 | **156.19** | 5,000 | PASS |
 | `file_read_l1-4-65536` | 4 | 64 KiB | **1,250,816.94** | 78,176.06 | 2.29 | 15.60 | 15,000 | PASS |
 | `file_read_l1_cached-4-65536` | 4 | 64 KiB | **2,214,739.48** | **138,421.22** (~135.2 GiB/s) | 1.58 | 2.00 | 20,000 | PASS |
 | `usrbio_read-4-65536` | 4 | 64 KiB | **4,484.71** | 280.29 | 246.06 | 447.59 | 2,000 | PASS |
@@ -82,9 +82,9 @@
 
 ## 4. 关键现象与优化分析
 
-1. **写路径优化效果（`file_write` vs `file_write_stream`：**11.21×** 提速）**：
-   - `file_write` 每次 64 KiB 都重新 `OpenWriteSession` + `Close()`，单次写触发 9 次串行远端 RPC（含 6 次 FMeta Raft 共识写 + 3 次 FServer 3 副本写），带宽仅 **12.13 MB/s**；
-   - `file_write_stream` 复用单个 `FileWriteSession` 并开启 `pack_writes_in_open_chunk + defer_extent_commit`（4 MiB 连续写聚合缓冲 + 连续 Extent 合并 + `Flush()/Close()` 单次批量提交），将 128 次 64 KiB 写（8 MiB）收敛为 2 次 4 MiB `Append` + 1 次 `FreezeChunk` + 1 次 `CommitExtentsBatch`，同机 10 节点 Onebox 端到端吞吐直接提升至 **135.97 MB/s（11.21×，P50 9.69 μs）**，内存后端达到 **2.11 GiB/s**。
+1. **写路径优化效果（`file_write` vs `file_write_stream`：**14.90×** 提速，P99 延迟降 **125×**）**：
+   - `file_write` 每次 64 KiB 都重新 `OpenWriteSession` + `Close()`，单次写触发 9 次串行远端 RPC（含 6 次 FMeta Raft 共识写 + 3 次 FServer 3 副本写），带宽仅 **11.02 MB/s**；
+   - `file_write_stream` 复用单个 `FileWriteSession`（所有并发 Chunk 复用同一个 Blob）并开启 **零拷贝 `BufferHandle` 写缓冲 + `max_inflight_writes=4` 异步多 In-Flight 流水线 + 延迟批量提交 + 多 Lane 并发 `Freeze`/`Seal`**，同机 10 节点 Onebox 端到端有效写带宽提升至 **164.25 MB/s（峰值 190.9 MB/s，对应 3 副本物理写 ~493 MB/s，已接近单 VM 虚拟盘 `fsync` 上限）**，P99 延迟从 35.6 ms 骤降至 **282.96 μs（-99.2%）**；内存参考后端纯引擎写带宽达 **3,547.57 MB/s (~3.46 GiB/s)**，P99 仅 **156.19 μs**。
 2. **元数据 `Create` 并行孤儿清理优化**：
    - `CreateInodeAndDentry` 后置的 `clear-orphan-mark`（`ino:<child>`）与 `del-orphan-ok`（`gc:<bucket>`）在真实 FStore 后端上并发执行，消除 1 次串行 Raft RTT：`create-4-0` 由 463 ops/s 提升至 **517.22 ops/s**，`dir_split_create-4-0` 由 429 ops/s 提升至 **532.15 ops/s（+24%）**。
 3. **热读路径多级缓存协同效应（**324.55×** 提速）**：
