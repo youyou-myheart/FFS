@@ -15,6 +15,7 @@
 - [元数据 KV Schema、动态目录分片与无跨 Shard 事务协议](docs/metadata_schema.md)
 - [FStore 底座契约与未来演进（RDMA / SPDK / EC / 跨 Shard 事务）](docs/fstore_evolution.md)
 - [测试、故障注入与验收门禁手册](docs/testing.md)
+- [性能测试报告与回归门禁基线](docs/performance.md)
 
 ## 代码目录
 
@@ -87,5 +88,5 @@ python3 -B scripts/fstore-onebox.py \
 ./build/ffs --help
 ./build/ffs format --master 10.0.0.10:8090 --meta-pool ffs-meta --hot-space ffs-hot myfs
 ./build/ffs mount myfs /mnt/ffs --cache-dir /nvme0/ffs-cache --consistency cto
-./build/ffs stripe set /mnt/ffs/checkpoints --stripe-count 64 --stripe-size 64MiB
+./build/ffs setstripe --master 10.0.0.10:8090 --meta-pool ffs-meta --stripe-count 8 --stripe-size 16M <ino>
 ```

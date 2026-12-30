@@ -67,11 +67,16 @@ python3 -B tools/run_acceptance.py \
 
 ## 3. 性能基准与门禁门槛
 
-### 3.1 核心引擎门槛（`--profile memory`，参考内存后端）
+完整实测基线数据、P50/P99 延迟、优化加速比实测结果与瓶颈分析见 [性能测试报告与回归门禁基线](performance.md)。
+
+### 3.1 核心引擎门槛（`--profile memory`，13 项负载 + 2 项加速比门禁）
 
 | 负载 | 并发 | 单线程操作数 | Payload | 最低中位数吞吐（ops/s） |
 | :--- | :---: | :---: | :---: | ---: |
 | `lookup` | 4 | 4,000 | 0 | 50,000 |
+| `lookup_cached` | 4 | 8,000 | 0 | 100,000 |
+| `getattr` | 4 | 4,000 | 0 | 50,000 |
+| `getattr_cached` | 4 | 8,000 | 0 | 100,000 |
 | `create` | 4 | 1,000 | 0 | 10,000 |
 | `dir_split_create` (64 桶) | 4 | 500 | 0 | 5,000 |
 | `rename_cross` | 4 | 500 | 0 | 5,000 |
@@ -79,19 +84,28 @@ python3 -B tools/run_acceptance.py \
 | `extent_scan` | 4 | 3,000 | 0 | 30,000 |
 | `chunk_io` | 4 | 1,000 | 4 KiB | 15,000 |
 | `file_read_l1` | 4 | 2,000 | 64 KiB | 15,000 |
+| `file_read_l1_cached` | 4 | 2,000 | 64 KiB | 20,000 |
 | `usrbio_read` | 4 | 500 | 64 KiB | 2,000 |
 
-### 3.2 真实集群门槛（`--profile fstore`，10 节点 Onebox）
+加速比门禁：`meta_cache_lookup_speedup >= 1.2×`、`meta_cache_getattr_speedup >= 1.2×`。
+
+### 3.2 真实集群门槛（`--profile fstore`，10 节点 Onebox，11 项负载 + 4 项加速比门禁）
 
 | 负载 | 并发 | 单线程操作数 | Payload | 最低中位数吞吐（ops/s） |
 | :--- | :---: | :---: | :---: | ---: |
 | `lookup` | 4 | 100 | 0 | 200 |
+| `lookup_cached` | 4 | 5,000 | 0 | 50,000 |
+| `getattr` | 4 | 100 | 0 | 200 |
+| `getattr_cached` | 4 | 5,000 | 0 | 50,000 |
 | `create` | 4 | 30 | 0 | 30 |
 | `dir_split_create` (64 桶) | 4 | 30 | 0 | 30 |
 | `file_write` | 2 | 10 | 64 KiB | 10 |
 | `file_read_cold` | 4 | 20 | 64 KiB | 30 |
 | `file_read_l1` | 4 | 200 | 64 KiB | 500 |
+| `file_read_l1_cached` | 4 | 400 | 64 KiB | 5,000 |
 | `usrbio_read` | 2 | 80 | 64 KiB | 200 |
+
+加速比门禁：`meta_cache_lookup_speedup >= 10.0×`、`meta_cache_getattr_speedup >= 10.0×`、`l1_block_cache_speedup >= 1.2×`、`l1_plus_meta_cache_speedup >= 5.0×`。
 
 ---
 
