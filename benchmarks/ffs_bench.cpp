@@ -139,7 +139,8 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
 
         if (mode == "lookup" || mode == "lookup_cached" || mode == "getattr" ||
             mode == "getattr_cached" || mode == "extent_commit" || mode == "extent_scan" ||
-            mode == "file_write" || mode == "file_read_cold" || mode == "file_read_l1" ||
+            mode == "file_write" || mode == "file_write_stream" ||
+            mode == "file_read_cold" || mode == "file_read_l1" ||
             mode == "file_read_l1_cached" || mode == "usrbio_read") {
             files[static_cast<std::size_t>(t)] =
                 setup_meta.Create(dirs[static_cast<std::size_t>(t)], "hot.bin").value().ino;
@@ -221,7 +222,7 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
             std::memset(write_buf.data(), 0x33, write_buf.size());
         }
         std::vector<std::byte> file_payload;
-        if (mode == "file_write") {
+        if (mode == "file_write" || mode == "file_write_stream") {
             file_payload.assign(std::max<std::size_t>(1, payload), std::byte{0x77});
         }
 
@@ -236,6 +237,20 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
             (void)meta.GetAttr(my_file);
         } else if (mode == "file_read_l1_cached") {
             (void)cached_data.Read(my_file, 0, seed_payload.size());
+        }
+
+        // For streaming write benchmark, open one reusable buffered write session per thread
+        // (matching real HPC checkpoint / POSIX open -> write*N -> close workloads).
+        std::unique_ptr<ffsys::data::FileWriteSession> stream_ws;
+        if (mode == "file_write_stream") {
+            ffsys::data::WriteSessionOptions sopts;
+            sopts.pack_writes_in_open_chunk = true;
+            sopts.defer_extent_commit = true;
+            sopts.write_buffer_bytes = 4ULL * 1024ULL * 1024ULL;
+            sopts.preallocate_chunks = 4;
+            sopts.refill_chunks = 4;
+            stream_ws = cold_data.OpenWriteSession(
+                my_file, run_tag + "-fws-" + std::to_string(tid), sopts);
         }
 
         ready.fetch_add(1, std::memory_order_release);
@@ -299,6 +314,13 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
                     my_file, run_tag + "-fw-" + std::to_string(tid) + "-" + std::to_string(i));
                 const std::uint64_t off = static_cast<std::uint64_t>(i) * file_payload.size();
                 ok = ws->Write(off, file_payload).ok() && ws->Close().ok();
+            } else if (mode == "file_write_stream") {
+                const std::uint64_t off = static_cast<std::uint64_t>(i) * file_payload.size();
+                ok = stream_ws->Write(off, file_payload).ok();
+                if (ok && i + 1 == ops_per_thread) {
+                    // Include full Flush + FreezeChunk + CommitExtentsBatch + SealSegment in timed window!
+                    ok = stream_ws->Close().ok();
+                }
             } else if (mode == "file_read_cold") {
                 auto r = cold_data.Read(my_file, 0, seed_payload.size());
                 ok = r.ok() && r.value().size() == seed_payload.size();
@@ -368,6 +390,7 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
     std::sort(all_lats.begin(), all_lats.end());
 
     const bool has_payload_bw = (mode == "chunk_io" || mode == "file_write" ||
+                                 mode == "file_write_stream" ||
                                  mode == "file_read_cold" || mode == "file_read_l1" ||
                                  mode == "file_read_l1_cached" || mode == "usrbio_read");
     BenchResult res;

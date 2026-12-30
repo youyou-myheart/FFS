@@ -1379,7 +1379,8 @@ Status MetaEngine::CreateInodeAndDentry(Ino parent_ino,
             return Status::Error(ErrorCode::kAlreadyExists, "dentry already exists");
         }
 
-        // Step 3: Remove ONLY the independent "orphan" marker key & gc registration.
+        // Step 3: Remove ONLY the independent "orphan" marker key & gc registration IN PARALLEL
+        // (they live on disjoint route_keys: ino:<child> and gc:<bucket>, cutting 1 full Raft RTT).
         // Never touches InodeAttr, so concurrent writes to the new file are never overwritten!
         backend::ConditionalWriteRequest clear_orphan;
         clear_orphan.route_key = RouteKeys::InoGroup(child_ino);
@@ -1388,7 +1389,6 @@ Status MetaEngine::CreateInodeAndDentry(Ino parent_ino,
             .op = backend::KvMutation::Op::kDelete,
             .key = MetaKeys::OrphanMark(),
         });
-        (void)store_.ConditionalWrite(clear_orphan);
 
         backend::ConditionalWriteRequest gc_del;
         gc_del.route_key = RouteKeys::Gc(GcBucketFor(child_ino));
@@ -1397,7 +1397,16 @@ Status MetaEngine::CreateInodeAndDentry(Ino parent_ino,
             .op = backend::KvMutation::Op::kDelete,
             .key = MetaKeys::OrphanGc(child_ino),
         });
-        (void)store_.ConditionalWrite(gc_del);
+
+        if ((store_.Capabilities() & backend::kCapDynamicFhaSdk) != 0) {
+            auto clear_task = AsyncExecutor::Default().Submit(
+                [this, req = std::move(clear_orphan)]() { return store_.ConditionalWrite(req); });
+            (void)store_.ConditionalWrite(gc_del);
+            (void)clear_task.get();
+        } else {
+            (void)store_.ConditionalWrite(clear_orphan);
+            (void)store_.ConditionalWrite(gc_del);
+        }
 
         if (out_attr != nullptr) *out_attr = attr;
         InvalidateDentryMetaCache(parent_ino, name);

@@ -48,6 +48,11 @@ struct WriteSessionOptions {
     // When true, appends consecutive writes into the same open Chunk inside this session's
     // Segment Blob until full or Flush()/Close(), minimizing chunk count on small sequential writes.
     bool pack_writes_in_open_chunk = false;
+    // When true (typically paired with pack_writes_in_open_chunk = true), aggregates contiguous
+    // writes up to write_buffer_bytes before streaming large Append RPCs and defers
+    // CommitExtentsBatch until chunk rollover or Flush()/Close().
+    bool defer_extent_commit = false;
+    std::size_t write_buffer_bytes = 4ULL * 1024ULL * 1024ULL;
 };
 
 class FileDataEngine;
@@ -91,6 +96,7 @@ public:
     std::uint64_t allocated_chunks() const noexcept;
     std::uint32_t stripe_count() const noexcept { return effective_stripe_count_; }
     std::uint64_t stripe_size() const noexcept { return effective_stripe_size_; }
+    bool HasPendingWrites() const noexcept;
     bool is_closed() const noexcept { return closed_; }
 
 private:
@@ -103,6 +109,9 @@ private:
         std::deque<backend::AllocatedChunk> ready_chunks;
         std::optional<backend::AllocatedChunk> active_chunk;
         std::uint64_t active_chunk_offset = 0;
+        // Contiguous in-memory write coalescing buffer (used when defer_extent_commit == true).
+        std::vector<std::byte> write_buf;
+        std::uint64_t write_buf_file_offset = 0;
     };
 
     void EnsureLanesInitialized(const InodeAttr& attr);
@@ -110,7 +119,10 @@ private:
     Status EnsureLaneSegmentCreated(BlobLane& lane);
     Result<backend::AllocatedChunk> TakeNextChunk(BlobLane& lane);
     Result<std::vector<backend::AllocatedChunk>> TakeChunkBatch(BlobLane& lane, std::size_t count);
+    Status DrainLaneBuffer(BlobLane& lane);
     Status FlushLane(BlobLane& lane);
+    void RecordPendingExtent(Extent ext);
+    Status CommitPendingExtents();
     Result<Extent> WritePayloadToChunk(const backend::AllocatedChunk& initial_chunk,
                                        std::uint64_t file_offset,
                                        std::span<const std::byte> payload);
@@ -124,7 +136,10 @@ private:
 
     std::uint32_t effective_stripe_count_ = 1;
     std::uint64_t effective_stripe_size_ = kLogicalChunkSize;
+    std::optional<InodeAttr> cached_attr_;
     std::vector<BlobLane> lanes_;
+    std::vector<Extent> pending_extents_;
+    std::uint64_t pending_max_size_ = 0;
     bool closed_ = false;
 };
 

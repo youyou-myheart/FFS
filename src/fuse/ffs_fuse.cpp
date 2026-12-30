@@ -251,6 +251,12 @@ Result<std::string> FuseFrontend::Read(std::uint64_t fh,
     if (!handle) {
         return Status::Error(ErrorCode::kInvalidArgument, "invalid file handle");
     }
+    {
+        std::lock_guard<std::mutex> io_lock(handle->io_mu);
+        if (handle->writer && handle->writer->HasPendingWrites()) {
+            if (auto fl = handle->writer->Flush(); !fl) return fl;
+        }
+    }
     const auto t0 = std::chrono::steady_clock::now();
     auto res = data_.ReadString(handle->ino, offset, length);
     if (res.ok()) {

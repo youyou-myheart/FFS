@@ -340,6 +340,49 @@ FFS_TEST(ConfigurableStripe1ToMAndVariableChunkSize) {
     FFS_EXPECT_EQ(rd_trunc.value(), std::string(2ULL << 20, 'B'));
 }
 
+FFS_TEST(BufferedStreamingWriteCoalescingAndDeferredCommit) {
+    backend::InMemoryMetaStore store;
+    backend::InMemoryChunkEngine chunks;
+    AlignedBufferPool pool(4096);
+    meta::MetaEngine meta(store, "stream-write-test");
+    FFS_EXPECT_OK(meta.Format({}));
+    data::FileDataEngine data(meta, chunks, pool);
+
+    auto f = meta.Create(kRootIno, "stream_ckpt.bin", 0644);
+    FFS_EXPECT_OK(f.status());
+
+    data::WriteSessionOptions sopts;
+    sopts.pack_writes_in_open_chunk = true;
+    sopts.defer_extent_commit = true;
+    sopts.write_buffer_bytes = 256ULL * 1024ULL;  // 256 KiB coalescing buffer
+    auto ws = data.OpenWriteSession(f.value().ino, "stream-writer", sopts);
+
+    // Stream 16 x 64 KiB = 1 MiB sequentially; should coalesce into 4 x 256 KiB Append calls
+    // inside 1 single Segment Blob and 1 single coalesced Extent on Flush()/Close()!
+    std::string full_payload;
+    full_payload.reserve(16 * 65536);
+    for (int i = 0; i < 16; ++i) {
+        std::string blk(65536, static_cast<char>('a' + (i % 26)));
+        auto wr = ws->WriteString(static_cast<std::uint64_t>(i) * 65536ULL, blk);
+        FFS_EXPECT_OK(wr.status());
+        full_payload.append(blk);
+    }
+    FFS_EXPECT_TRUE(ws->HasPendingWrites());
+    FFS_EXPECT_OK(ws->Close());
+    FFS_EXPECT_TRUE(!ws->HasPendingWrites());
+
+    // Must have created only 1 Blob and coalesced contiguous extents into 1 Extent!
+    FFS_EXPECT_EQ(ws->blob_seq_ids().size(), 1U);
+    auto exts = meta.ListExtents(f.value().ino);
+    FFS_EXPECT_OK(exts.status());
+    FFS_EXPECT_EQ(exts.value().size(), 1U);
+    FFS_EXPECT_EQ(exts.value()[0].length, full_payload.size());
+
+    auto rd = data.ReadString(f.value().ino, 0, full_payload.size());
+    FFS_EXPECT_OK(rd.status());
+    FFS_EXPECT_EQ(rd.value(), full_payload);
+}
+
 }  // namespace
 
 int main() { return ffsys::test::RunAllTests(); }

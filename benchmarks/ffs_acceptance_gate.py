@@ -34,6 +34,7 @@ MEMORY_CASES = [
     ("extent_commit", 4, 1500, 0, 20000),
     ("extent_scan", 4, 3000, 0, 30000),
     ("chunk_io", 4, 1000, 4096, 15000),
+    ("file_write_stream", 4, 256, 65536, 5000),
     ("file_read_l1", 4, 2000, 65536, 15000),
     ("file_read_l1_cached", 4, 2000, 65536, 20000),
     ("usrbio_read", 4, 500, 65536, 2000),
@@ -48,6 +49,7 @@ FSTORE_CASES = [
     ("create", 4, 30, 0, 30),
     ("dir_split_create", 4, 30, 0, 30),
     ("file_write", 2, 10, 65536, 10),
+    ("file_write_stream", 2, 128, 65536, 500),
     ("file_read_cold", 4, 20, 65536, 30),
     ("file_read_l1", 4, 200, 65536, 500),
     ("file_read_l1_cached", 4, 400, 65536, 5000),
@@ -65,6 +67,7 @@ FSTORE_SPEEDUP_GATES = [
     ("meta_cache_getattr_speedup", "getattr-4-0", "getattr_cached-4-0", 10.0),
     ("l1_block_cache_speedup", "file_read_cold-4-65536", "file_read_l1-4-65536", 1.2),
     ("l1_plus_meta_cache_speedup", "file_read_cold-4-65536", "file_read_l1_cached-4-65536", 5.0),
+    ("buffered_stream_write_speedup", "file_write-2-65536", "file_write_stream-2-65536", 5.0),
 ]
 
 

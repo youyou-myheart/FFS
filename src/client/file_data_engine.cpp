@@ -55,6 +55,55 @@ std::uint64_t FileWriteSession::allocated_chunks() const noexcept {
     return total;
 }
 
+bool FileWriteSession::HasPendingWrites() const noexcept {
+    if (!pending_extents_.empty()) return true;
+    for (const auto& lane : lanes_) {
+        if (!lane.write_buf.empty()) return true;
+    }
+    return false;
+}
+
+void FileWriteSession::RecordPendingExtent(Extent ext) {
+    if (!pending_extents_.empty()) {
+        auto& prev = pending_extents_.back();
+        if (!prev.is_hole && !ext.is_hole && prev.chunk_id == ext.chunk_id &&
+            prev.logical_chunk_idx == ext.logical_chunk_idx &&
+            prev.file_offset + prev.length == ext.file_offset &&
+            prev.chunk_offset + prev.length == ext.chunk_offset) {
+            prev.length += ext.length;
+            prev.state = ext.state;
+            return;
+        }
+    }
+    pending_extents_.push_back(std::move(ext));
+}
+
+Status FileWriteSession::DrainLaneBuffer(BlobLane& lane) {
+    if (lane.write_buf.empty()) return Status::Ok();
+    std::vector<std::byte> to_write;
+    to_write.swap(lane.write_buf);
+    const std::uint64_t off = lane.write_buf_file_offset;
+    lane.write_buf_file_offset = 0;
+    auto ext_res = WriteSlotPayload(off, to_write);
+    if (!ext_res) return ext_res.status();
+    RecordPendingExtent(std::move(ext_res.value()));
+    return Status::Ok();
+}
+
+Status FileWriteSession::CommitPendingExtents() {
+    if (pending_extents_.empty()) return Status::Ok();
+    std::vector<Extent> batch;
+    batch.swap(pending_extents_);
+    const std::uint64_t min_size = pending_max_size_;
+    auto res = engine_.meta_.CommitExtentsBatch(ino_, std::move(batch), min_size);
+    if (!res) return res.status();
+    if (cached_attr_.has_value()) {
+        cached_attr_->layout_type = LayoutType::kExtentTree;
+        if (min_size > cached_attr_->size) cached_attr_->size = min_size;
+    }
+    return Status::Ok();
+}
+
 void FileWriteSession::EnsureLanesInitialized(const InodeAttr& attr) {
     if (!lanes_.empty()) return;
     const std::uint32_t raw_count = (opts_.stripe_count > 0) ? opts_.stripe_count : attr.stripe_count;
@@ -295,12 +344,16 @@ Result<Extent> FileWriteSession::WriteSlotPayload(std::uint64_t file_offset,
         const std::uint64_t new_tail = start_chunk_off + payload.size();
         ChunkState final_state = ChunkState::kOpen;
         if (opts_.pack_writes_in_open_chunk) {
-            auto synced = engine_.chunks_.SyncChunkAsync(ch.chunk_id, new_tail).get();
-            if (!synced) {
-                last_err = synced.status();
-                lane.active_chunk.reset();
-                lane.active_chunk_offset = 0;
-                continue;
+            // In deferred-commit streaming mode, skip per-write SyncChunk; Flush()/Close()
+            // will FreezeChunk once the chunk rolls over or the session flushes.
+            if (!opts_.defer_extent_commit) {
+                auto synced = engine_.chunks_.SyncChunkAsync(ch.chunk_id, new_tail).get();
+                if (!synced) {
+                    last_err = synced.status();
+                    lane.active_chunk.reset();
+                    lane.active_chunk_offset = 0;
+                    continue;
+                }
             }
             lane.active_chunk = ch;
             lane.active_chunk_offset = new_tail;
@@ -355,9 +408,15 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
         return std::size_t{0};
     }
 
-    auto attr_res = engine_.meta_.GetAttr(ino_);
-    if (!attr_res) return attr_res.status();
-    const InodeAttr& attr = attr_res.value();
+    // Reuse cached inode attr inside an active deferred-commit write session once promoted
+    // out of kInline, eliminating a remote GetAttr RPC on every Write() call!
+    if (!opts_.defer_extent_commit || !cached_attr_.has_value() ||
+        cached_attr_->layout_type == LayoutType::kInline) {
+        auto attr_res = engine_.meta_.GetAttr(ino_);
+        if (!attr_res) return attr_res.status();
+        cached_attr_ = attr_res.value();
+    }
+    const InodeAttr attr = *cached_attr_;
     if (attr.type != FileType::kRegular) {
         return Status::Error(ErrorCode::kIsDirectory, "cannot write to non-regular file");
     }
@@ -378,6 +437,7 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
         }
         std::memcpy(buf.data() + offset, data.data(), data.size());
         if (auto st = engine_.meta_.PutInline(ino_, buf); !st) return st;
+        cached_attr_->size = new_size;
         return data.size();
     }
 
@@ -399,6 +459,8 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
                 if (!ext_res) return ext_res.status();
                 auto prom = engine_.meta_.PromoteInlineToExtent(ino_, std::move(ext_res.value()), new_size);
                 if (!prom) return prom.status();
+                cached_attr_->layout_type = LayoutType::kExtentTree;
+                cached_attr_->size = new_size;
                 return data.size();
             } else {
                 std::span<const std::byte> old_span(
@@ -407,6 +469,7 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
                 if (!old_ext) return old_ext.status();
                 auto prom = engine_.meta_.PromoteInlineToExtent(ino_, std::move(old_ext.value()), attr.size);
                 if (!prom) return prom.status();
+                cached_attr_->layout_type = LayoutType::kExtentTree;
             }
         }
     }
@@ -434,6 +497,46 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
         });
         cur_off += take;
         data_pos += take;
+    }
+
+    // High-throughput buffered + deferred-commit streaming write fast path:
+    // coalesces contiguous writes up to write_buffer_bytes before streaming large Append RPCs
+    // and defers CommitExtentsBatch until chunk rollover or Flush()/Close().
+    if (opts_.defer_extent_commit && detached_commit_gen == 0) {
+        for (const auto& sl : slices) {
+            auto sub = data.subspan(sl.data_pos, sl.length);
+            BlobLane& lane = lanes_[sl.lane_idx];
+            if (opts_.write_buffer_bytes > 0 && sub.size() < opts_.write_buffer_bytes) {
+                const bool contiguous =
+                    !lane.write_buf.empty() &&
+                    (lane.write_buf_file_offset + lane.write_buf.size() == sl.file_offset) &&
+                    ((lane.write_buf_file_offset / effective_stripe_size_) ==
+                     (sl.file_offset / effective_stripe_size_));
+                if (!lane.write_buf.empty() &&
+                    (!contiguous || lane.write_buf.size() + sub.size() > opts_.write_buffer_bytes)) {
+                    if (auto st = DrainLaneBuffer(lane); !st) return st;
+                }
+                if (lane.write_buf.empty()) {
+                    lane.write_buf_file_offset = sl.file_offset;
+                }
+                lane.write_buf.insert(lane.write_buf.end(), sub.begin(), sub.end());
+                if (lane.write_buf.size() >= opts_.write_buffer_bytes) {
+                    if (auto st = DrainLaneBuffer(lane); !st) return st;
+                }
+            } else {
+                if (auto st = DrainLaneBuffer(lane); !st) return st;
+                auto ext_res = WriteSlotPayload(sl.file_offset, sub);
+                if (!ext_res) return ext_res.status();
+                RecordPendingExtent(std::move(ext_res.value()));
+            }
+        }
+        pending_max_size_ = std::max(pending_max_size_, new_size);
+        cached_attr_->layout_type = LayoutType::kExtentTree;
+        cached_attr_->size = std::max(cached_attr_->size, new_size);
+        if (pending_extents_.size() >= 64U) {
+            if (auto st = CommitPendingExtents(); !st) return st;
+        }
+        return data.size();
     }
 
     std::vector<Extent> committed_extents;
@@ -519,9 +622,12 @@ Status FileWriteSession::FlushLane(BlobLane& lane) {
 Status FileWriteSession::Flush() {
     Status first_err = Status::Ok();
     for (auto& lane : lanes_) {
-        Status st = FlushLane(lane);
-        if (!st && first_err.ok()) first_err = st;
+        if (auto st = DrainLaneBuffer(lane); !st && first_err.ok()) first_err = st;
     }
+    for (auto& lane : lanes_) {
+        if (auto st = FlushLane(lane); !st && first_err.ok()) first_err = st;
+    }
+    if (auto st = CommitPendingExtents(); !st && first_err.ok()) first_err = st;
     return first_err;
 }
 
