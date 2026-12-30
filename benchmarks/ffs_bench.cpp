@@ -176,6 +176,12 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
         }
     }
 
+    // Shared single file for N-to-1 parallel write scaling benchmark (1:N Segment Blobs).
+    ffsys::Ino shared_n_to_1_file = 0;
+    if (mode == "file_write_n_to_1") {
+        shared_n_to_1_file = setup_meta.Create(root_ino, "shared_n_to_1.ckpt").value().ino;
+    }
+
     // Optional USRBIO server for usrbio_read mode.
     std::string shm_path;
     std::unique_ptr<ffsys::usrbio::UsrbioChannel> srv_ch;
@@ -222,7 +228,7 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
             std::memset(write_buf.data(), 0x33, write_buf.size());
         }
         std::vector<std::byte> file_payload;
-        if (mode == "file_write" || mode == "file_write_stream") {
+        if (mode == "file_write" || mode == "file_write_stream" || mode == "file_write_n_to_1") {
             file_payload.assign(std::max<std::size_t>(1, payload), std::byte{0x77});
         }
 
@@ -242,7 +248,7 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
         // For streaming write benchmark, open one reusable buffered write session per thread
         // (matching real HPC checkpoint / POSIX open -> write*N -> close workloads).
         std::unique_ptr<ffsys::data::FileWriteSession> stream_ws;
-        if (mode == "file_write_stream") {
+        if (mode == "file_write_stream" || mode == "file_write_n_to_1") {
             ffsys::data::WriteSessionOptions sopts;
             sopts.pack_writes_in_open_chunk = true;
             sopts.defer_extent_commit = true;
@@ -250,8 +256,10 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
             sopts.max_inflight_writes = 4;
             sopts.preallocate_chunks = 8;
             sopts.refill_chunks = 8;
+            const ffsys::Ino target_ino =
+                (mode == "file_write_n_to_1") ? shared_n_to_1_file : my_file;
             stream_ws = cold_data.OpenWriteSession(
-                my_file, run_tag + "-fws-" + std::to_string(tid), sopts);
+                target_ino, run_tag + "-fws-" + std::to_string(tid), sopts);
         }
 
         ready.fetch_add(1, std::memory_order_release);
@@ -315,11 +323,20 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
                     my_file, run_tag + "-fw-" + std::to_string(tid) + "-" + std::to_string(i));
                 const std::uint64_t off = static_cast<std::uint64_t>(i) * file_payload.size();
                 ok = ws->Write(off, file_payload).ok() && ws->Close().ok();
-            } else if (mode == "file_write_stream") {
-                const std::uint64_t off = static_cast<std::uint64_t>(i) * file_payload.size();
-                ok = stream_ws->Write(off, file_payload).ok();
+            } else if (mode == "file_write_stream" || mode == "file_write_n_to_1") {
+                const std::uint64_t base_off =
+                    (mode == "file_write_n_to_1")
+                        ? (static_cast<std::uint64_t>(tid) *
+                           static_cast<std::uint64_t>(ops_per_thread) * file_payload.size())
+                        : 0ULL;
+                const ffsys::Gen detached_gen =
+                    (mode == "file_write_n_to_1")
+                        ? (static_cast<ffsys::Gen>(tid + 1) * 100000ULL + 1ULL)
+                        : 0ULL;
+                const std::uint64_t off = base_off + static_cast<std::uint64_t>(i) * file_payload.size();
+                ok = stream_ws->Write(off, file_payload, detached_gen).ok();
                 if (ok && i + 1 == ops_per_thread) {
-                    // Include full Flush + FreezeChunk + CommitExtentsBatch + SealSegment in timed window!
+                    // Include full Flush + FreezeChunk + CommitExtents + SealSegment in timed window!
                     ok = stream_ws->Close().ok();
                 }
             } else if (mode == "file_read_cold") {
@@ -391,7 +408,7 @@ BenchResult RunBenchWithBackend(const BenchConfig& cfg,
     std::sort(all_lats.begin(), all_lats.end());
 
     const bool has_payload_bw = (mode == "chunk_io" || mode == "file_write" ||
-                                 mode == "file_write_stream" ||
+                                 mode == "file_write_stream" || mode == "file_write_n_to_1" ||
                                  mode == "file_read_cold" || mode == "file_read_l1" ||
                                  mode == "file_read_l1_cached" || mode == "usrbio_read");
     BenchResult res;

@@ -196,6 +196,17 @@ Status FileWriteSession::CommitPendingExtents() {
     std::vector<Extent> batch;
     batch.swap(pending_extents_);
     const std::uint64_t min_size = pending_max_size_;
+    if (pending_detached_gen_ != 0) {
+        // Lock-free N-to-1 HPC path: commit each extent without CAS on InodeAttr!
+        for (auto& ext : batch) {
+            if (auto st = engine_.meta_.CommitExtentDetached(
+                    ino_, std::move(ext), pending_detached_gen_++, effective_stripe_size_);
+                !st) {
+                return st;
+            }
+        }
+        return Status::Ok();
+    }
     auto res = engine_.meta_.CommitExtentsBatch(ino_, std::move(batch), min_size);
     if (!res) return res.status();
     if (cached_attr_.has_value()) {
@@ -603,7 +614,11 @@ Result<std::size_t> FileWriteSession::Write(std::uint64_t offset,
     // High-throughput zero-copy buffered + async pipelined + deferred-commit streaming write path:
     // coalesces contiguous writes in an aligned BufferHandle up to write_buffer_bytes, then
     // dispatches zero-copy async chunk writes across FServers without blocking the caller.
-    if (opts_.defer_extent_commit && detached_commit_gen == 0) {
+    // Supports BOTH normal POSIX batch commit and lock-free N-to-1 detached_commit_gen!
+    if (opts_.defer_extent_commit) {
+        if (detached_commit_gen != 0 && pending_detached_gen_ == 0) {
+            pending_detached_gen_ = detached_commit_gen;
+        }
         for (const auto& sl : slices) {
             auto sub = data.subspan(sl.data_pos, sl.length);
             BlobLane& lane = lanes_[sl.lane_idx];

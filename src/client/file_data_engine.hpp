@@ -155,6 +155,7 @@ private:
     std::deque<AsyncTask<Result<Extent>>> inflight_writes_;
     std::vector<Extent> pending_extents_;
     std::uint64_t pending_max_size_ = 0;
+    Gen pending_detached_gen_ = 0;
     bool closed_ = false;
 };
 
